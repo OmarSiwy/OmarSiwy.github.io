@@ -8,7 +8,7 @@ tags:
   - analog
   - tooling
   - llm
-draft: true
+draft: false
 ---
 
 As analog design becomes more and more accessible to the public, a wave of people wanting to work on their own projects has started. However, the typical design flow of analog projects is not widely discussed, especially with the involvement of LLMs. Below, we discuss how to approach any analog design project to ensure P(success) is as close to 1 as possible before fabrication.

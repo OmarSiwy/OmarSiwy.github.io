@@ -8,7 +8,7 @@ tags:
   - analog
   - tooling
   - llm
-draft: true
+draft: false
 ---
 
 This builds on the precursor article, [The System Designer Approach to Analog](/blog/system-designer-approach-analog/). Now we explore the acceleration of the design process, and specifically clarify which stages are error-prone (and require human intervention or supervision) versus which stages could be left to run, or even run in a loop (like the loops Boris Cherny at Anthropic describes for Claude Code).

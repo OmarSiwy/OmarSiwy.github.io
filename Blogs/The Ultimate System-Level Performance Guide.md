@@ -9,7 +9,7 @@ tags:
   - rust
   - zig
   - cpp
-draft: true
+draft: false
 ---
 
 As LLMs become better and better at implementation, and people use them blindly, it is more important than ever that our software fundamentals are strong, so that we can guide the LLMs not just in implementing functionality but in implementing it optimally: less data read and written, and at the same time more efficient logic.
