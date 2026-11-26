@@ -1,0 +1,311 @@
+
+## 10. Working with the compiler
+
+**The rule: write the obvious code, then give the optimizer the facts it cannot prove.** A modern
+compiler knows every arithmetic trick. What it lacks is knowledge about your program: that two
+pointers never overlap, that a length cannot change inside a loop, that a branch is almost never
+taken. When it cannot prove such a fact, it must generate code that is correct in the case you know
+to be impossible, and that code is slower.
+
+There are three facts worth stating again and again.
+
+### Fact 1: this value cannot change behind your back
+
+A loop that adds into a struct field through a pointer looks harmless. In C++ and Zig, the field
+lives in memory that the input might overlap, so the compiler has to be ready to store it on every
+iteration. Rust is the interesting case: `&mut self` already promises that nothing else can reach
+the struct.
+
+@@3 t10 member
+
+A local variable cannot be reached through any pointer, so copying the field into a local states
+the fact in every language. The compiler keeps the sum in a register and is free to vectorize.
+
+@@3 t10 local_accumulator
+
+### Fact 2: these arrays do not overlap, and their lengths match
+
+C++ says it with `__restrict` and by passing small values by value; Zig with `noalias` and
+assertions on the lengths. In Rust the overlap question is settled by the types. What remains
+there is the bounds check: `a[i]` can panic, and a loop that can exit in the middle is harder to
+vectorize, so assert the lengths once and iterate instead of indexing.
+
+@@3 rust=t10/indexed+t10/proved cpp=t10/aliased+t10/proved zig=t10/aliased+t10/proved
+
+### Fact 3: this path is rare
+
+Keep the failure path out of line and mark it cold. The hot path then costs one compare and one
+branch that is never taken, and stays small enough to inline. The same snippets show a second
+small fact: division by a constant is cheapest on unsigned types.
+
+@@3 t10 helpers
+
+**Measured**, in nanoseconds per element on 4,096 elements:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Sum into the field through a pointer | 0.255 | 0.051 | 0.051 | 0.299 | 0.051 |
+| Sum into a local, store once | 0.255 | 0.050 | 0.050 | 0.081 | 0.050 |
+| `scale_add`, may overlap | 0.255 | 0.054 | (not expressible) | 0.050 | 0.042 |
+| `scale_add`, proved not to overlap | 0.255 | 0.053 | 0.053 | 0.049 | 0.042 |
+
+Read this table as a map of where the facts matter today.
+
+- **GCC needs the local accumulator**: 3.7 times faster with it. Clang and Zig 0.18 cope without, by
+  testing for overlap at run time and jumping to a vectorized copy of the loop. Rust needs no help
+  at all.
+- **The no-overlap promise changed nothing measurable here.** All three vectorizing compilers emit
+  that same run-time test. The promise removes the test and the scalar fallback copy, which makes
+  the code smaller, not faster at this size. State the fact anyway: the run-time test is only
+  generated for simple loops.
+- **Zig 0.17 is at 0.255 in every row.** With the vectorizer off, no promise helps. Writing the loop
+  with `@Vector` by hand brings it to 0.046.
+- **Do not do the compiler's job for it.** I also tried a hand-unrolled version of the sum with
+  four scalar accumulators. It measured 0.255 on GCC and 0.108 on Clang, against 0.069 and 0.054
+  for the plain loop in the same run: the manual unrolling hid the pattern the vectorizer was
+  looking for. It is not in the kit.
+
+### Build settings are part of the source
+
+@@begin3
+@@rust toml
+[profile.release]
+opt-level = 3
+lto = "fat"         # inline across crates
+codegen-units = 1   # one unit: the optimizer sees everything
+
+# Name a baseline when you need one; never
+# ship target-cpu=native:
+#   RUSTFLAGS="-C target-cpu=x86-64-v3"
+@@cpp cmake
+set(CMAKE_BUILD_TYPE Release)  # -O3
+# Inline across translation units:
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+
+# Name a baseline when you need one; never
+# ship -march=native, and never -ffast-math
+# for the whole build:
+add_compile_options(-march=x86-64-v3)
+@@zig sh
+# One compilation unit by default.
+zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+
+# Without -Dcpu the target is the build
+# machine's own CPU, and the binary may not
+# run anywhere else.
+@@end3
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Write `x * 10`, `x / 8`, a plain sum or a plain bit count. The compiler turns them into shifts, `lea`, a multiply by a magic constant, or a closed form. Hand-written versions are at best equal. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), days 1 to 5, 11 and 24 |
+| Prefer range-based loops and standard algorithms to index loops that re-read a size or a pointer each time round. | same, days 8 and 9 |
+| A span with a fixed extent lets the compiler unroll completely. Give it the trip count when you know it. | same, day 10 |
+| A call can only be hoisted out of a loop if the compiler knows it has no side effects. Say so (`[[gnu::pure]]`, `[[gnu::const]]`), or hoist it yourself. | same, day 13 |
+| Writing through a `char*`, or to a global, inside a loop forces everything to be reloaded, because bytes may alias anything. Work on locals and write back once. | same, days 14 and 15 |
+| Inlining is what unlocks the other optimizations: constants propagate and dead branches disappear. It needs the body to be visible, so use headers, generics or link-time optimization. | same, day 17 |
+| Split a function into a small inline check and a large out-of-line body. Callers pay for the check only. | same, day 18 |
+| Comparisons against a fixed-size literal compile to a couple of integer compares, with no call to `memcmp`. | same, day 22 |
+| Undefined behavior is a contract the optimizer relies on: a signed loop counter cannot overflow, so it can be widened; an unsigned one can wrap, so it cannot. | [Algorithms for Modern Hardware](https://en.algorithmica.org/hpc/) |
+| Profile-guided optimization tells the compiler what is hot, what is cold and which branch goes which way. Add link-time and post-link layout optimization on top for large programs. | Algorithms for Modern Hardware; [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| Instead of fast-math for the whole build, switch off only what blocks you: the `errno` contract of the math functions and trapping semantics. | [Agner Fog](https://www.agner.org/optimize/) |
+| When an optimization does not happen, ask three questions: did the compiler have the information, was the transformation legal, and is it implemented? Then read the assembly. | Algorithms for Modern Hardware |
+
+**Enforced by** `member-accumulator`, `large-generic-function`, `inline-always-large`,
+`float-mode-unjustified`, `native-cpu-in-build` and `fast-math-global` in the linter;
+`needless_range_loop`, `manual_memcpy`, `inline_always` and the cast lints in clippy;
+`performance-*` in clang-tidy.
+
+## 11. Binary size
+
+**The rule: know what every part of the binary is for, and pay for generic code once.** Size is a
+performance property. Machine code has to fit in the instruction cache like data has to fit in the
+data cache, large binaries start slower, and on embedded and WebAssembly targets size is the budget
+itself.
+
+Two things inflate a binary without anyone deciding to. The first is generic code: a template or
+generic function is compiled again for every type it is used with. The second is everything the
+toolchain adds by default: symbols, unwinding tables, formatting machinery, a statically linked
+runtime.
+
+**The example** tackles the first. Keep the generic part a one-line shell, and put the body in a
+function that is compiled exactly once. (The C++ body lives in a `.cpp` file; the header shows its
+declaration.)
+
+@@3 t11 shell
+
+The second source of size is handled in the build. A size-focused configuration next to the
+speed-focused one costs a few lines:
+
+@@begin3
+@@rust toml
+[profile.release-small]
+inherits = "release"
+opt-level = "z"     # optimize for size
+panic = "abort"     # no unwinding tables
+strip = true        # no symbols
+
+# cargo build --profile release-small
+@@cpp sh
+g++ -std=c++20 -Os \
+    -ffunction-sections -fdata-sections \
+    -Wl,--gc-sections -s \
+    checksum_main.cpp fundamentals.cpp
+@@zig sh
+zig build -Doptimize=ReleaseSmall -Dstrip=true
+
+# build.zig passes the option on:
+#   .strip = b.option(bool, "strip", "..."),
+@@end3
+
+**Measured**: the size in bytes of the same command-line tool, which reads standard input and
+prints its checksum. All three print `11e60398` for the input `Wikipedia`.
+
+| Build | Rust | Zig 0.17 | C++ (GCC), dynamic | C++ (GCC), static |
+|---|---|---|---|---|
+| Tuned for speed | 393,664 | 4,041,176 | 16,936 | 979,856 |
+| Speed, symbols stripped | | 241,528 | | |
+| Tuned for size, stripped | 297,480 | 151,848 | 14,560 | 772,320 |
+
+Three lessons sit in this table. Zig's unstripped binary is 94% debug information: strip before you
+compare anything. The dynamically linked C++ binary is tiny only because its runtime lives in a
+shared library that the table does not count; the static column is the honest comparison. And Rust
+stops near 300 KB because its standard library ships precompiled for speed; going lower means
+rebuilding it, which is where the min-sized-rust guide continues.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Apply the steps in order of effort: release build, strip, optimize for size, link-time optimization, one codegen unit, abort on panic. Then rebuild the standard library for size, and only then give up `std`. | [min-sized-rust](https://github.com/johnthagen/min-sized-rust) |
+| Find the generic functions that were instantiated most often and the crates that contribute most, before changing any code. | same (`cargo-llvm-lines`, `cargo-bloat`) |
+| Profile size like time: by section, by symbol and by source file, and diff two builds to see what a change cost. File size and loaded size are different numbers. | [Bloaty](https://github.com/google/bloaty) |
+| A minimal program goes from about 4 KB to 45 bytes once start-up code, the C library, section tables and finally parts of the header itself are removed. Nothing in an executable is there by necessity. | [A Whirlwind Tutorial on Creating Really Teensy ELF Executables](https://www.muppetlabs.com/~breadbox/software/tiny/teensy.html) |
+| Every template instantiation is a copy. When the instruction cache is the bottleneck, optimizing for size is optimizing for speed. | [Agner Fog](https://www.agner.org/optimize/); [What Every Programmer Should Know About Memory](https://www.akkadia.org/drepper/cpumemory.pdf) |
+| Inlining, unrolling and loop unswitching all trade size for speed. Forced inlining of a large function multiplies it by its number of call sites. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), days 12, 17 and 18 |
+| Every dependency is code you ship. Count them. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+
+**Enforced by** `large-generic-function`, `inline-always-large` and `release-build-not-tuned` in the
+linter. A size budget is best enforced in continuous integration: build the size profile and fail
+when the binary grows past a recorded number.
+
+## 12. I/O and system calls
+
+**The rule: cross the kernel boundary in batches.** A system call is not a function call. The CPU
+switches privilege level, saves state, and comes back to caches that the kernel has partly
+overwritten. That costs on the order of a hundred nanoseconds before any real work happens. A
+program that calls the kernel once per line, per record or per event spends its time on the
+crossing, not on the data.
+
+The fix is always the same: collect work in user space, then hand the kernel a lot of it at once.
+
+**The example** writes one million lines to a file. The careless version reaches the kernel for
+every line. In C++ the trap has a name, `std::endl`, which writes a newline and then flushes. Zig
+makes the buffer an argument of the writer, so an unbuffered writer is something you have to ask
+for.
+
+@@3 t12 unbuffered
+
+The buffered version formats into 64 KiB of user-space memory and calls the kernel once per full
+buffer. In all three, the final flush is explicit and its result is checked: a buffered writer
+that is simply dropped can lose the last block of output without telling anyone.
+
+@@3 t12 buffered
+
+**Measured**: one million lines, with the number of `write` system calls read from `/proc/self/io`.
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Unbuffered: system calls | 2,000,000 | 2,000,000 | 2,000,000 | 1,000,000 | 1,000,000 |
+| Unbuffered: ns per line | 227 | 273 | 217 | 115 | 122 |
+| Buffered: system calls | 106 | 106 | 106 | 106 | 106 |
+| Buffered: ns per line | 8.1 | 9.8 | 13.9 | 21.8 | 24.6 |
+
+Buffering removes 99.99% of the system calls and makes the loop 5 to 28 times faster. Two details
+are worth a second look. Unbuffered Rust and Zig make **two** calls per line, because the formatter
+hands the number and the newline to the file separately; C++ makes one because the stream assembles
+the line before `endl` flushes it. And once buffering is in place, C++ is the slowest: with the
+kernel out of the picture, the cost that remains is `iostream` formatting. The assembly section
+replaces it and reaches 3.5 ns per line.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| `io_uring` is batching built into the interface: the program fills a queue of requests that it shares with the kernel and enters the kernel once for all of them. | [Lord of the io_uring](https://unixism.net/loti/) |
+| A kernel-side polling thread removes even that one call. Buffers registered in advance are not mapped again for every request. | same |
+| Requests complete in any order: tag each one, and link the ones that must run in sequence. Use the `liburing` helper library, not the raw interface. | same |
+| Count system calls before optimizing anything else (`strace -c`, `perf trace`). Then look at where threads wait off the CPU. | [Systems Performance](https://www.brendangregg.com/systems-performance-2nd-edition-book.html) |
+| Read and write files sequentially, in blocks of at least a few kilobytes. | [Agner Fog](https://www.agner.org/optimize/) |
+| Optimize in the order network, disk, memory, CPU: the slowest resource first. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| A page fault is a system call you did not write. Touch memory before the latency-critical phase, and avoid unmapping in one thread while others run. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| A good lock never enters the kernel when it is uncontended. The system call is for the slow path only. | [Rust Atomics and Locks](https://marabos.nl/atomics/) |
+
+**Enforced by** `endl`, `unbuffered-writer`, `unbuffered-file-write`, `print-in-loop`,
+`flush-in-loop` and `io-call-in-loop` in the linter; `print_stdout`, `unbuffered_bytes` and
+`unused_io_amount` in clippy; `performance-avoid-endl` and `cert-err33-c` in clang-tidy.
+
+## 13. Correctness tooling
+
+**The rule: every fast version needs a slow version to check it against, and a machine to do the
+checking.** The techniques in this article remove the things that make bugs visible: bounds checks,
+obvious control flow, one-element-at-a-time logic. Without tooling, optimized code is where the
+off-by-one in the tail loop hides for a year. With it, optimizing becomes safe enough to do
+routinely.
+
+Three layers, from cheapest to most thorough:
+
+1. **Assertions** state what a function expects and what it promises. They cost one predictable
+   branch each, and they turn silent corruption into a crash on the line that caused it.
+2. **Differential tests** run the fast version and the obvious version on the same input and
+   compare. The obvious version is the specification.
+3. **Fuzzers and sanitizers** generate the inputs you did not think of and catch the memory and
+   threading errors that produce no wrong output today.
+
+Assertions first. The standard C++ `assert` disappears in release builds, which is exactly where
+the optimized code runs, so the kit uses a `CHECK` that stays on, with its failure path out of line.
+
+@@3 rust=t13/asserts cpp=support/check+t13/asserts zig=t13/asserts
+
+Then the differential check, written as one function that takes arbitrary bytes. The unit tests call
+it with random input, and the same function is the whole body of a fuzz target: `cargo fuzz` in
+Rust, libFuzzer in C++, and the fuzzer built into Zig's test runner.
+
+@@3 rust=t13/differential cpp=t13/differential+fuzz/fuzz zig=t13/differential
+
+**Measured: what the tooling caught while this article was written.** Performance work produced
+four real defects in a few hundred lines; none of them changed a benchmark number, and each was
+caught by a machine or by writing down a proof.
+
+| Defect | Caught by |
+|---|---|
+| The hand-written insertion sort from the assembly section iterated over the range `1..0` on an empty list. | Zig's integer-overflow check, inside a randomized differential test, on the first run. |
+| A prefetch address was computed with pointer arithmetic that runs past the end of the array, which is undefined behavior in C++ even if the pointer is never read. | Review while writing the bounds argument for the comment; fixed by doing the arithmetic on integers. |
+| The kit's own layout helper used one assertion for two conditions. | The build-time linter: the Rust example refused to compile until it was split. |
+| Three benchmarks reported numbers that were artifacts (topic 7). | Reading the assembly after a result looked too good. |
+
+The C++ tests also pass under GCC's address, undefined-behavior and thread sanitizers, and the Zig
+tests pass in its safe build modes. One gap to be honest about: the fuzz entry points are in the
+kit, but the sandbox had no libFuzzer runtime, so here they ran only as randomized unit tests.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Safety first, then performance, then developer experience, in that order when they conflict. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| Assert arguments, return values and invariants: at least two assertions per function on average. Assert what must hold and what must not. | Tiger Style |
+| One condition per assertion, so a failure names its cause. Assert relationships between compile-time constants, and the sizes of types. | Tiger Style |
+| Put a bound on every loop and every queue, avoid recursion, and handle every error: most catastrophic failures start as a non-fatal error that was handled badly. | Tiger Style |
+| The address sanitizer finds out-of-bounds and use-after-free at about twice the run time. The thread sanitizer finds data races at 2 to 20 times. The memory sanitizer finds reads of uninitialized memory, and needs every library instrumented. | [Sanitizers wiki](https://github.com/google/sanitizers/wiki) |
+| A fuzz target is one function taking bytes. It must be deterministic and fast, and must never exit. Keep the corpus it finds and replay it as a regression test. | [libFuzzer](https://llvm.org/docs/LibFuzzer.html) |
+| Combine the fuzzer with the sanitizers: the fuzzer finds the input, the sanitizer notices the damage. | libFuzzer |
+| Memory-ordering bugs can be invisible on x86 and real on ARM. Test concurrent code on both. | [Rust Atomics and Locks](https://marabos.nl/atomics/) |
+| Force each dispatch path in tests. The AVX2 path is not tested by a machine that picks AVX-512. | [Agner Fog](https://www.agner.org/optimize/) |
+| A generation counter in a handle turns use-after-free from a memory error into a failed lookup. | [Handles are the better pointers](https://floooh.github.io/2018/06/17/handles-vs-pointers.html) |
+
+**Enforced by** `missing-assertion`, `compound-assertion`, `swallowed-error`, `unbounded-loop`,
+`exception-in-hot-path` and `allow-without-reason` in the linter; `unwrap_used`,
+`undocumented_unsafe_blocks`, `let_underscore_must_use` and `allow_attributes_without_reason` in
+clippy; `bugprone-*`, `cert-err33-c` and warnings-as-errors for C++; `perf_sanitize(target address)`
+in the CMake module.

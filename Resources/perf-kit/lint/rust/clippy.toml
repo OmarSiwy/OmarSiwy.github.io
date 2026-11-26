@@ -1,0 +1,31 @@
+# Thresholds for the lints named in lints.toml. Place next to Cargo.toml.
+
+too-many-lines-threshold = 70          # a function fits on one screen
+too-many-arguments-threshold = 6       # System V passes six integer arguments in registers
+max-fn-params-bools = 1
+max-struct-bools = 2
+cognitive-complexity-threshold = 15
+
+trivial-copy-size-limit = 16           # two registers: pass by value below this
+pass-by-value-size-limit = 128         # two cache lines: pass by reference above this
+enum-variant-size-threshold = 64       # one cache line
+large-error-threshold = 64
+too-large-for-stack = 4096             # one page
+array-size-threshold = 16384
+stack-size-threshold = 65536
+
+avoid-breaking-exported-api = false    # report the signature fixes on public items too
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-types = [
+    { path = "std::collections::LinkedList", reason = "one cache miss per element: use Vec or VecDeque" },
+    { path = "std::collections::BTreeMap", reason = "pointer-chasing nodes: sort a Vec and search it, or justify with an allow" },
+]
+
+disallowed-methods = [
+    { path = "std::sync::mpsc::channel", reason = "unbounded queue: use sync_channel(capacity) so overload shows up as back-pressure" },
+    { path = "std::thread::yield_now", reason = "spinning hides a missing wake-up: block on the event instead" },
+]

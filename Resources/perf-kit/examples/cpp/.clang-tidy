@@ -1,0 +1,73 @@
+# clang-tidy policy for "Software Fundamentals for the LLM Era".
+# The number after each group is the article topic it enforces.
+# Copy to the project root. PerfLint.cmake runs it on every translation unit.
+Checks: >
+  -*,
+  performance-*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-optin.performance.Padding,
+  clang-analyzer-optin.cplusplus.VirtualCall,
+  concurrency-mt-unsafe,
+  cert-err33-c,
+  cert-err34-c,
+  cert-flp30-c,
+  misc-no-recursion,
+  misc-redundant-expression,
+  misc-unused-parameters,
+  misc-unused-using-decls,
+  misc-throw-by-value-catch-by-reference,
+  misc-misplaced-const,
+  modernize-use-nodiscard,
+  modernize-use-noexcept,
+  modernize-use-override,
+  modernize-use-emplace,
+  modernize-use-starts-ends-with,
+  modernize-loop-convert,
+  modernize-avoid-bind,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-pro-type-member-init,
+  cppcoreguidelines-narrowing-conversions,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  cppcoreguidelines-avoid-non-const-global-variables,
+  cppcoreguidelines-no-malloc,
+  readability-function-size,
+  readability-function-cognitive-complexity,
+  readability-simplify-boolean-expr,
+  readability-non-const-parameter,
+  readability-redundant-string-cstr,
+  readability-redundant-smartptr-get,
+  readability-misleading-indentation,
+  readability-avoid-nested-conditional-operator,
+  readability-else-after-return
+
+# Every finding stops the build. Silence one with `// NOLINT(check) reason`.
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*'
+FormatStyle: file
+
+CheckOptions:
+  # 1. Clean code: a function fits on one screen and takes at most six arguments
+  #    (System V passes six integer arguments in registers).
+  readability-function-size.LineThreshold: 70
+  readability-function-size.ParameterThreshold: 6
+  readability-function-size.NestingThreshold: 4
+  readability-function-size.StatementThreshold: 120
+  readability-function-size.BranchThreshold: 20
+  readability-function-cognitive-complexity.Threshold: 20
+  readability-function-cognitive-complexity.IgnoreMacros: true
+  # 3. Data-oriented design: report any struct that wastes even one alignment unit.
+  clang-analyzer-optin.performance.Padding:AllowedPad: 7
+  # 8. Allocation: a push_back loop without reserve, on the usual containers.
+  performance-inefficient-vector-operation.EnableProto: true
+  performance-unnecessary-value-param.AllowedTypes: 'std::span;std::string_view'
+  performance-move-const-arg.CheckTriviallyCopyableMove: false
+  # 10. Working with the compiler: values up to two registers travel by value.
+  performance-unnecessary-copy-initialization.AllowedTypes: 'std::span;std::string_view'
+  # 13. Correctness
+  bugprone-assert-side-effect.AssertMacros: 'assert,CHECK,DCHECK'
+  bugprone-unused-return-value.CheckedReturnTypes: '::std::error_code;::std::expected;::std::from_chars_result;::std::to_chars_result'
+  misc-throw-by-value-catch-by-reference.CheckThrowTemporaries: true

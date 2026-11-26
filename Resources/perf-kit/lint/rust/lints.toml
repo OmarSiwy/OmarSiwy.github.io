@@ -1,0 +1,131 @@
+# Paste into Cargo.toml (or `[workspace.lints]` plus `lints.workspace = true`
+# in each member). Every line maps to a topic of the article; the number in
+# the comment is the topic. `cargo clippy --all-targets` then enforces them,
+# and `-D warnings` in CI turns the warn-level ones into errors.
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"       # 13: every unsafe operation is marked where it happens
+unused_must_use = "deny"              # 13: no dropped Results
+variant_size_differences = "warn"     # 3: one big variant makes every value big
+trivial_numeric_casts = "warn"        # 10
+unused_qualifications = "warn"        # 1
+let_underscore_drop = "warn"          # 13: `let _ = guard` unlocks immediately
+
+[lints.clippy]
+# Whole groups first; the entries below tighten or relax single lints.
+perf = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+
+# 1. Clean code
+too_many_lines = "deny"               # threshold in clippy.toml: 70
+cognitive_complexity = "warn"
+match_wildcard_for_single_variants = "warn"
+wildcard_enum_match_arm = "warn"      # a new variant must be handled, not swallowed by `_`
+unused_self = "warn"
+branches_sharing_code = "warn"
+
+# 2. API design
+too_many_arguments = "deny"           # threshold in clippy.toml: 6
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+needless_pass_by_value = "warn"
+trivially_copy_pass_by_ref = "deny"   # small values travel in registers
+large_types_passed_by_value = "deny"
+ptr_arg = "deny"                      # take &[T] and &str, not &Vec<T> and &String
+must_use_candidate = "warn"
+missing_errors_doc = "warn"
+
+# 3. Data-oriented design
+linkedlist = "deny"
+vec_box = "deny"
+box_collection = "deny"
+rc_buffer = "deny"
+redundant_allocation = "deny"
+large_enum_variant = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "warn"
+rc_mutex = "deny"
+mutex_atomic = "deny"                 # a Mutex<bool> is an AtomicBool with extra steps
+mutex_integer = "deny"
+
+# 4. Branchless and bit tricks: use the named operation, it lowers to one instruction
+manual_is_power_of_two = "deny"
+manual_rotate = "deny"
+manual_swap = "deny"
+manual_clamp = "deny"
+manual_midpoint = "warn"
+manual_div_ceil = "warn"
+manual_bits = "warn"
+bool_to_int_with_if = "deny"          # usize::from(condition), not if/else
+needless_bitwise_bool = "warn"
+
+# 5. SIMD / floating point
+# suboptimal_flops is left off on purpose: it suggests mul_add everywhere, and
+# without +fma in the target features mul_add is a call into libm.
+imprecise_flops = "warn"
+float_cmp = "warn"
+while_float = "warn"
+
+# 8. Allocation
+redundant_clone = "deny"
+implicit_clone = "warn"
+assigning_clones = "warn"             # clone_from reuses the destination's buffer
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+needless_collect = "deny"
+format_push_string = "deny"           # write! into the String instead of allocating a temporary
+format_collect = "deny"
+str_to_string = "warn"
+clone_on_ref_ptr = "warn"             # Rc::clone(&x) shows the reference-count bump
+same_item_push = "deny"
+vec_init_then_push = "deny"
+reserve_after_initialization = "deny"
+slow_vector_initialization = "deny"
+extend_with_drain = "deny"
+iter_with_drain = "warn"
+unnecessary_box_returns = "warn"
+useless_vec = "deny"
+rc_clone_in_vec_init = "deny"
+significant_drop_tightening = "warn"  # hold locks for the shortest possible time
+significant_drop_in_scrutinee = "warn"
+
+# 10. Working with the compiler
+inline_always = "warn"                # justify each one with an allow and a reason
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+missing_const_for_fn = "warn"
+manual_memcpy = "deny"                # copy_from_slice is one memcpy; the loop is bounds checks
+needless_range_loop = "deny"          # iterate, do not index: no bounds checks to hoist
+explicit_counter_loop = "warn"
+manual_assert = "warn"
+
+# 12. I/O
+print_stdout = "warn"                 # lock once and write through a buffer
+print_stderr = "warn"
+unbuffered_bytes = "deny"
+unused_io_amount = "deny"
+verbose_file_reads = "warn"
+read_zero_byte_vec = "deny"
+
+# 13. Correctness
+unwrap_used = "deny"                  # use `?`, or `expect("why this cannot fail")`
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+missing_safety_doc = "deny"
+let_underscore_must_use = "deny"
+unused_result_ok = "deny"
+map_err_ignore = "warn"
+panic_in_result_fn = "warn"
+infinite_loop = "warn"
+debug_assert_with_mut_call = "deny"
+mixed_read_write_in_expression = "deny"
+mem_forget = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes_without_reason = "deny"  # #[allow(..., reason = "...")] or nothing

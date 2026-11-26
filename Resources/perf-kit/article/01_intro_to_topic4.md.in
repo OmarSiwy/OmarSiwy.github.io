@@ -1,0 +1,300 @@
+# Software Fundamentals for the LLM Era: Zig, Rust and C++
+
+As LLMs become better and better at implementation, and people use them blindly, it is more
+important than ever that our software fundamentals are strong, so that we can guide the LLMs not
+just in implementing functionality but in implementing it optimally: less data read and written,
+and at the same time more efficient logic.
+
+The topics below were each popularized in their own field, whether game design, compiler design or
+operating-system design. Each adds a layer that the reader may not have considered before.
+
+| # | Topic | The rule in one line |
+|---|---|---|
+| 1 | Clean code | Clean means the reader can see what the machine will do. |
+| 2 | API design | Build an API in layers, and let the caller enter at the layer they can afford. |
+| 3 | Data-oriented design | Lay data out for the loop that reads it, not for the noun it describes. |
+| 4 | Branchless programming | When a branch depends on unpredictable data, turn the decision into arithmetic. |
+| 5 | SIMD | When the same operation applies to every element, apply it to 8 or 16 elements per instruction. |
+| 6 | Parallelism | Find the independent work, first inside one core, then across cores. |
+| 7 | Measurement | A claim without a measurement is a guess; a measurement the compiler can see through is a wrong one. |
+| 8 | Allocation | Allocate by lifetime, not by object. |
+| 9 | Hardware-aware algorithms | Count cache misses and mispredicted branches, not comparisons. |
+| 10 | Working with the compiler | Write the obvious code, then give the optimizer the facts it cannot prove. |
+| 11 | Binary size | Know what every part of the binary is for, and pay for generic code once. |
+| 12 | I/O and system calls | Cross the kernel boundary in batches. |
+| 13 | Correctness tooling | Every fast version needs a slow version to check it against, and a machine to do the checking. |
+
+After the thirteen topics come four sections that tie them together: a scoreboard of five
+toolchains on one implementation, a reading of the assembly that explains every gap and closes
+most of them, the build-time checks that enforce the rules in each language, and the skills that
+teach the same rules to a model.
+
+## How to read this article
+
+Every claim below is backed by code that compiles, passes its tests and was timed on the same
+machine. Each topic has the same four parts:
+
+1. **The rule**, in one paragraph.
+2. **The example**, in Rust, C++ and Zig side by side. All three implement the same algorithm on
+   the same data, generated from the same seed.
+3. **Measured**: the before and after, on five toolchains.
+4. **More from the sources**: the other techniques the reading list teaches for that topic, each
+   with its origin.
+
+The code is not typed into this document. A script cuts it from the tested files and lays the three
+languages out in columns, so what you read is what ran. Only lint annotations and a few attributes
+(`#[must_use]`, clippy allows) are trimmed. The files, the benchmark driver and the lint tooling
+come with the article as a kit.
+
+### The five toolchains
+
+| Column | Compiler | Back end | Notes |
+|---|---|---|---|
+| Zig 0.17 | Zig 0.17.1, `ReleaseFast` | LLVM 22.1.8 | Loop auto-vectorizer **off** |
+| Zig 0.18 | Zig 0.18.0-dev.1124, `ReleaseFast` | LLVM 23.1.4 | Loop auto-vectorizer **on** |
+| Rust | rustc 1.97.0, `opt-level = 3`, fat LTO, one codegen unit, macerator 0.6.0 | LLVM 22.1.6 | |
+| C++ GCC | g++ 13.3.0, `-O3`, LTO | GCC | |
+| C++ Clang | clang++ 18.1.3, `-O3`, thin LTO | LLVM 18.1.3 | Four LLVM releases older than the other LLVM columns |
+
+The two Zig columns answer one question: what does the auto-vectorizer buy? Zig 0.17.1 ships with
+LLVM's loop vectorizer switched off. The Zig project disabled it in April 2026 after
+[LLVM issue 186922](https://github.com/llvm/llvm-project/issues/186922) miscompiled the Zig compiler
+itself. The 0.18 development build has it on again. I confirmed both by reading the assembly: the
+same probe loop contains no `ymm` instruction under 0.17.1 and 23 under 0.18.
+
+### How the numbers were made
+
+- **Same target for everyone.** All builds target `x86-64-v3` (AVX2 and FMA). Zig otherwise defaults
+  to the build machine's CPU, and Rust and C++ default to plain x86-64, which would compare
+  instruction sets, not compilers. macerator's run-time dispatch is capped at AVX2 for the same
+  reason.
+- **Same work for everyone.** One SplitMix64 generator, one seed and one size per benchmark in all
+  three languages.
+- **Fastest run wins.** Each kernel runs 3 to 2,000 times and reports its fastest run. The whole
+  suite then runs five times, interleaved across toolchains, and each cell is the best of the five.
+  Noise only ever adds time.
+- **Nothing is visible to the optimizer.** Inputs, outputs and the functions themselves pass through
+  a black box. Topic 7 shows what happens otherwise.
+
+### What the numbers cannot tell you
+
+- The machine is a cloud VM with two virtual cores (Intel Xeon, 2.1 GHz nominal, AVX-512 capable).
+  Treat a difference under about 15% as noise. The thread and cache-miss rows are noisier still:
+  between rounds they moved by up to a factor of 2.8.
+- The Zig 0.18 build is a development snapshot, installed from an unofficial npm repackaging because
+  ziglang.org was not reachable from the sandbox. Its numbers show the direction, not a release.
+- One machine is one data point. The assembly section explains each gap, so you can predict what
+  your machine will do instead of trusting mine.
+
+### Sources I could not read in full
+
+Two entries are videos (Mike Acton's talk, the Naughty Dog fibers talk); I used the published slides
+and the GDC abstract. *Clean Code* and *Systems Performance* are books without a free edition, and
+*Performance-Aware Programming* is a paid course; they are represented by their free companion
+pages only. The Intel Intrinsics Guide is a lookup tool, not prose. Everything else on the list was
+read end to end.
+
+## 1. Clean code
+
+**The rule: clean means the reader can see what the machine will do.** Small functions, clear names
+and one idea per function all survive contact with performance. One rule does not: "prefer
+polymorphism to `if` and `switch`". It hides the data behind a pointer and the work behind an
+indirect call, and the compiler can see through neither.
+
+**The example** is the one from
+[Clean Code, Horrible Performance](https://www.computerenhance.com/p/clean-code-horrible-performance):
+sum the areas of a million squares, rectangles, triangles and circles. The textbook version gives
+every shape its own type and a dynamically dispatched `area`:
+
+@@3 t01 dyn
+
+The four formulas differ only by a constant. Once the kind is a value instead of a type, one table
+replaces both the types and the branch:
+
+@@3 t01 table
+
+**Measured**, in nanoseconds per shape (lower is better):
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Indirect call per shape | 7.29 | 7.83 | 6.87 | 7.83 | 7.31 |
+| `switch` on the kind | 4.62 | 5.54 | 5.19 | 3.98 | 4.62 |
+| Table lookup | 0.55 | 0.61 | 0.57 | 0.54 | 0.95 |
+
+The table version is 12 to 14 times faster than the dispatched one in every language. Muratori
+reports about 1.5 times for the switch and 10 times for the table; the shape of his result
+reproduces on different hardware and three compilers. The one outlier, Clang at 0.95, is explained
+and fixed in the assembly section.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| A function is at most 70 lines and a line at most 100 columns. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| Push `if`s up and `for`s down: the parent function owns the control flow, the leaves are straight-line work. | Tiger Style |
+| A hot loop is its own function taking plain values, with no `self`. The compiler can then keep everything in registers. | Tiger Style |
+| Do not split a function only because it is long. Keep a critical inner loop in one piece. | [Agner Fog](https://www.agner.org/optimize/) |
+| Where dispatch is needed in hot code, resolve it at compile time (templates, generics, `comptime`). | Agner Fog |
+| One array per kind replaces the type hierarchy. Changing an object's kind is moving it between arrays. | [Data-Oriented Design](https://www.dataorienteddesign.com/dodbook/) |
+| Number enum values densely from zero, so a `switch` can become a jump table or a lookup. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), day 23 |
+| Write the obvious arithmetic. The compiler already knows the shift, `lea` and closed-form tricks. | Advent of Compiler Optimisations, days 3, 4 and 24 |
+| Put units and qualifiers last in a name (`latency_ms_max`), so related names line up. | Tiger Style |
+
+**Enforced by** `function-too-long`, `line-too-long`, `recursion` and `dynamic-dispatch-in-hot-path`
+in the linter; `too_many_lines` and `cognitive_complexity` in clippy; `readability-function-size`
+and `misc-no-recursion` in clang-tidy.
+
+## 2. API design
+
+**The rule: build an API in layers, and let the caller enter at the layer they can afford.** The
+bottom layer does the work on memory the caller owns: no allocation, no I/O, no hidden state. Each
+layer above adds one convenience and is written entirely in terms of the layer below. A caller in a
+hurry uses the top; a caller in a hot loop uses the bottom; neither pays for the other.
+
+An API that only offers the convenient form decides the allocation pattern for every caller,
+forever. That is the usual way a fast kernel ends up slow in production.
+
+**The example** is a hex encoder in three layers, and a batch caller that enters below the top one.
+Zig makes the layering part of the signature: a function that can allocate takes an `Allocator`, so
+the bottom layer visibly cannot.
+
+@@3 t02 layers+usage
+
+**Measured.** This topic is checked by a test, not a stopwatch: after the first call, `encode_lines`
+must leave the buffer's capacity unchanged, in all three languages. The batch path performs zero
+allocations in steady state. Topic 8 puts a number on what that is worth.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Judge an API on five axes: granularity, redundancy, coupling, retention and flow control. Less coupling and more caller control are always better; the others are trade-offs. | [Designing and Evaluating Reusable Components](https://caseymuratori.com/blog_0024) |
+| Write the calling code first, then the API that makes it pleasant. | same |
+| Anything that reads a file is built on a function that takes bytes. A library must not own the I/O. | same |
+| Make it usable before reusable. Wait for the second real use before extracting the shared part. | [Semantic Compression](https://caseymuratori.com/blog_0015) |
+| On x86-64 Linux, six integer arguments travel in registers and a struct of up to 16 bytes travels in two. Pass `span`, `string_view` and small structs by value. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), day 16 |
+| Replace a run of same-typed or `bool` arguments with an options struct, so a call site cannot swap them. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| Prefer the simplest return type that works: nothing, then a flag, then a value, then an optional, then an error. | Tiger Style |
+| A function that allocates takes the arena as a parameter. The caller, who knows the lifetime, chooses it. | [Untangling Lifetimes](https://www.rfleury.com/p/untangling-lifetimes-the-arena-allocator) |
+| Do not react to outside events one at a time. Collect them and process a batch at your own pace. | Tiger Style |
+
+**Enforced by** `too-many-parameters`, `bool-parameters`, `small-type-by-reference` and
+`global-allocator-in-library` in the linter; `too_many_arguments`, `fn_params_excessive_bools`,
+`trivially_copy_pass_by_ref`, `large_types_passed_by_value` and `ptr_arg` in clippy;
+`readability-function-size` and `performance-unnecessary-value-param` in clang-tidy.
+
+## 3. Data-oriented design
+
+**The rule: lay data out for the loop that reads it, not for the noun it describes.** A cache line
+is 64 bytes, and a miss to memory costs on the order of a hundred additions. The cost of a loop is
+therefore mostly the number of cache lines it pulls in. Put what a loop reads next to each other,
+and move everything else out of its way.
+
+**The example** is a particle system. The object-shaped version keeps each particle's position,
+velocity, name, color and timestamps together: 64 bytes, of which the movement loop uses 16.
+
+@@3 t03 aos
+
+The data-shaped version stores one array per field. The loop now streams through exactly the bytes
+it needs, and each statement is a plain array operation that every compiler can vectorize. Zig has
+the transformation in its standard library as `MultiArrayList`. Deleting a particle needs no
+`alive` flag: a particle exists exactly when it is in the arrays.
+
+@@3 t03 soa+existence
+
+Field order matters inside one struct as well. In a C-layout struct, declaration order is memory
+order, and the compiler pads each field to its alignment:
+
+@@3 t03 padding
+
+The size assertions are the point. They turn "someone added a field and the struct no longer fits a
+cache line" from a silent slowdown into a compile error.
+
+**Measured**, in nanoseconds per particle over one million particles:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Array of structs | 2.26 | 2.29 | 2.31 | 3.93 | 2.39 |
+| Struct of arrays | 0.81 | 0.55 | 0.55 | 0.54 | 0.56 |
+
+The same arithmetic runs four times faster because it touches a quarter of the memory and
+vectorizes. Zig 0.17 lands at 0.81 because its auto-vectorizer is off; an explicit `@Vector` loop
+brings it to 0.54. GCC's slow array-of-structs result is its own story, told in the assembly
+section.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Where there is one, there are many. Write the function for the batch, not for the item. | [Mike Acton, CppCon 2014](https://youtu.be/rX0ItVEVjHc) |
+| A `bool` in a struct is one bit of information occupying part of a 512-bit line. Split the objects into one array per state instead. | Mike Acton |
+| Existence-based processing: membership in an array replaces the flag and the null check. Keep a list of dirty items, not a dirty flag on every item. | [Data-Oriented Design](https://www.dataorienteddesign.com/dodbook/) |
+| Use a struct of arrays when a loop reads some fields of every element. Use an array of structs when it reads every field of some elements. | Data-Oriented Design; [Algorithmica](https://en.algorithmica.org/hpc/) |
+| Keep search keys in their own dense array, apart from the values. | Data-Oriented Design |
+| Sort or group the data so that the branches in the loop become predictable. | Data-Oriented Design |
+| Count cache lines, not reads. A 32-bit index does the job of a 64-bit pointer in half the space. | Algorithmica |
+| Put the fields used together first and in the order of use; move rarely used fields to a second struct. `pahole` shows the holes. | [What Every Programmer Should Know About Memory](https://www.akkadia.org/drepper/cpumemory.pdf) |
+| Use the smallest integer type that fits for anything stored a million times. | [Agner Fog](https://www.agner.org/optimize/) |
+| `perf mem` and data-type profiling show which struct fields actually miss. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+
+**Enforced by** `linked-list`, `boxed-elements`, `nested-growable`, `node-container-in-hot-path`,
+`siphash-in-hot-path`, `struct-padding`, `bool-heavy-struct`, `missing-size-assert` and
+`arch-sized-field` in the linter; `linkedlist`, `vec_box`, `box_collection`, `large_enum_variant`
+and `struct_excessive_bools` in clippy; the padding analyzer
+(`clang-analyzer-optin.performance.Padding`) in clang-tidy; and the layout helpers in the kit
+(`assert_size!`, `PERF_ASSERT_SIZE`, `layout.assertSize`).
+
+## 4. Branchless programming
+
+**The rule: when a branch depends on unpredictable data, turn the decision into arithmetic.** A
+modern CPU guesses every branch and runs ahead. A right guess is free. A wrong one throws away 15
+to 25 cycles of work. On data that is a coin flip, the guess is wrong half the time, and that
+penalty becomes the whole cost of the loop.
+
+A branch the CPU can predict is fine. Error checks, loop exits and "almost never" cases should stay
+branches: they are free when predicted and keep the rare path out of the way.
+
+**The example** copies the values below a limit out of an array of random numbers, the core of
+every filter. The natural version asks a question the CPU cannot answer in advance:
+
+@@3 t04 branchy
+
+The branchless version does the same work for every element: it always stores, and then moves the
+output cursor by zero or one. A rejected value is simply overwritten by the next store.
+
+@@3 t04 branchless
+
+The same idea comes in a few standard shapes: one comparison for a range, a table instead of a
+chain of comparisons, a hint that a condition is a coin flip, and the named bit operation instead
+of a hand-written bit loop.
+
+@@3 t04 toolbox
+
+**Measured**, in nanoseconds per element on 65,536 random values with half of them kept:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Branch per element | 2.90 | 2.93 | 3.32 | 3.52 | 2.97 |
+| Branchless | 0.26 | 0.25 | 0.37 | 0.28 | 0.24 |
+
+Ten to twelve times faster, with the same number of source lines. Rust's 0.37 is a bounds check on
+`out[kept]` that the other two languages do not perform in release builds; the assembly section
+removes it.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Predication: compute both outcomes and select one. It wins when the branch is right less than roughly three times in four. | [Algorithmica: Branchless Programming](https://en.algorithmica.org/hpc/pipelining/branchless/) |
+| `[[likely]]` and its relatives change where code is placed, not how the CPU predicts. Use them to move the cold path away. | Algorithmica |
+| Pad a data structure so that a loop always runs the same number of steps. A constant trip count has no exit branch to miss. | Algorithmica |
+| Replace a branch with a lookup, with arithmetic, or with a select. Fold several tests into one branch by comparing a whole word at once. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| Fix a branch only when the profile shows bad speculation. Without profile feedback the compiler cannot know the miss rate, and neither can you. | same |
+| The classic mask tricks: sign, absolute value, minimum and maximum, power-of-two test, merging bits under a mask. Read them to learn the vocabulary; write the named intrinsic. | [Bit Twiddling Hacks](https://graphics.stanford.edu/~seander/bithacks.html) |
+| One unsigned comparison checks a range. `&` and `\|` on values known to be 0 or 1 avoid the short-circuit branch. | [Agner Fog](https://www.agner.org/optimize/) |
+| Hoist a test that does not change inside the loop out of it yourself. Compilers do it only at their highest optimization level. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), day 12 |
+| In a validating loop, accumulate the error bits and test once after the loop. | [Designing a SIMD Algorithm from Scratch](https://mcyoung.xyz/2023/11/27/simd-base64/) |
+
+**Enforced by** `branch-in-hot-loop`, `manual-bit-trick` and `division-in-hot-loop` in the linter;
+`bool_to_int_with_if`, `manual_is_power_of_two`, `manual_rotate`, `manual_swap` and `manual_clamp`
+in clippy.

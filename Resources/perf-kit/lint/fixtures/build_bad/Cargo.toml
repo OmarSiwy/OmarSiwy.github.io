@@ -1,0 +1,10 @@
+[package] # expect: release-build-not-tuned, warnings-not-strict
+name = "fixture"
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+opt-level = 3
+
+[build]
+rustflags = ["-C", "target-cpu=native"] # expect: native-cpu-in-build

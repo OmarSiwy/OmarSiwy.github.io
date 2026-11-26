@@ -1,0 +1,549 @@
+
+## The scoreboard: one implementation, five toolchains
+
+**No language wins. The spread between compilers is small where the code is explicit and large
+where the code leans on the optimizer or the standard library.** This table collects the "after"
+version of each kernel, exactly as shown in the topics above.
+
+| Kernel | Unit | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang | Slowest / fastest |
+|---|---|---|---|---|---|---|---|
+| 5. Explicit SIMD sum | ns/element | 0.075 | 0.075 | 0.069 | 0.074 | 0.065 | 1.2 |
+| 6. SIMD, four accumulators | ns/element | 0.043 | 0.043 | 0.049 | 0.042 | 0.037 | 1.3 |
+| 9. Eytzinger search | ns/lookup | 141 | 138 | 170 | 155 | 130 | 1.3 |
+| 4. Branchless filter | ns/element | 0.26 | 0.25 | 0.37 | 0.28 | 0.24 | 1.5 |
+| 3. Struct of arrays | ns/particle | 0.81 | 0.55 | 0.55 | 0.54 | 0.56 | 1.5 |
+| 1. Table lookup | ns/shape | 0.55 | 0.61 | 0.57 | 0.54 | 0.95 | 1.8 |
+| 5. Scalar conditional sum | ns/element | 1.39 | 1.41 | 1.23 | 0.79 | 0.50 | 2.8 |
+| 8. Arena per request | ns/request | 616 | 617 | 203 | 519 | 560 | 3.0 |
+| 12. Buffered output | ns/line | 8.1 | 9.8 | 13.9 | 21.8 | 24.6 | 3.0 |
+| 10. Sum into a local | ns/element | 0.255 | 0.050 | 0.050 | 0.081 | 0.050 | 5.1 |
+
+The rows are sorted by spread, and the order tells the story:
+
+- **Top three rows: explicit code.** Intrinsics, `@Vector`, macerator, a hand-laid-out tree. All
+  five toolchains land within 30% of each other, which on this machine is close to noise. When the
+  source says exactly what should happen, the language stops mattering.
+- **Middle rows: optimizer-dependent code.** Each compiler makes one questionable choice somewhere:
+  Rust keeps a bounds check, Clang fuses a multiply into the wrong place, Zig 0.17 does not
+  vectorize.
+- **Bottom rows: library-dependent code.** The largest gaps are not the compiler at all. They are
+  the standard library's sort, its string type and its number formatting.
+- **Every toolchain is fastest somewhere and slowest somewhere.** Clang leads six rows and trails
+  two. Zig leads output and trails the auto-vectorized loops. Rust leads the arena and trails the
+  filter.
+
+The large differences between the Zig 0.17 and 0.18 columns are exactly the rows that depend on the
+loop vectorizer (struct of arrays, sum into a local).
+
+## Reading the assembly: why they differ, and how to level them
+
+**Every gap in the scoreboard has a cause you can read in the inner loop, and almost every one
+closes with a source change of a few lines.** The method is the same each time: find the inner
+loop, find the register that is both read and written in every iteration (the dependency chain),
+and look at what sits on that chain and what calls or branches are inside the loop.
+
+To get the assembly: `cargo rustc --release -- --emit asm` for Rust, `-S -masm=intel` for GCC and
+Clang, `-femit-asm` for Zig. The kit's `tools/looptext.py` prints just the innermost loop of a
+named function. One Rust-specific trap: small functions are inlined across crates and never appear
+in the library's own assembly, so the kit calls each kernel from a probe binary.
+
+### Fused multiply-add: wrong place in Clang, missing in Rust and Zig
+
+The table kernel from topic 1 runs at 0.95 ns under Clang and 0.54 under GCC. Clang's loop:
+
+```asm
+movzx       edx, byte ptr [rdi]
+vmovss      xmm1, dword ptr [rcx + 4*rdx]      ; factor = table[kind]
+vmulss      xmm1, xmm1, dword ptr [rdi + 4]    ; factor * width
+vfmadd231ss xmm0, xmm1, dword ptr [rdi + 8]    ; total += that * height
+add         rdi, 12
+cmp         rdi, rax
+jne         .loop
+```
+
+`xmm0` is the running total. Clang merged the last multiply and the addition into one fused
+multiply-add, which sounds like a win: one instruction fewer. But the total now passes through a
+4-cycle instruction every iteration where a plain add takes 2. The loop cannot run faster than its
+chain, so it runs at half speed. Computing the product in its own statement keeps the multiply off
+the chain: C and C++ compilers fuse within one expression but not across statements. Clang then
+emits `vmulss`, `vmulss`, `vaddss xmm0, xmm0, xmm1`: one instruction more, and 0.48 ns, the fastest
+of all five.
+
+The reverse case exists too. Rust and Zig never fuse `x * k + y` on their own, so a loop that would
+benefit must ask with `mul_add` or `@mulAdd`. That took `scale_add` from 0.053 to 0.047 in Rust and
+to 0.046 in Zig 0.18.
+
+@@3 rust=t10/fused cpp=t01/table_unfused zig=t10/fused
+
+The Rust form comes with a warning I verified: in a build whose target lacks FMA, `mul_add`
+compiles to a call into the math library, which is far slower than the multiply and add it
+replaced. This is why the kit's clippy policy leaves `suboptimal_flops` off.
+
+### A select on the dependency chain
+
+The scalar conditional sum of topic 5 costs 1.2 to 1.4 ns in Rust and Zig and 0.5 in Clang, from
+the same LLVM. For `if value < limit { sum += value }`, rustc and Zig hand LLVM the form "new sum =
+condition ? sum + value : sum". The select between old and new sum sits on the chain, after the
+add. Clang's front end produces "sum += condition ? value : 0": the select happens off to the side
+and only the add is serial. Writing that form by hand levels everyone:
+
+@@3 t05 scalar_select
+
+All five toolchains then measure between 0.48 and 0.58. GCC, which had compiled the original into a
+real branch, benefits as well.
+
+### A bounds check the compiler cannot remove
+
+The branchless filter stores to `out[kept]`. `kept` can never exceed the number of values seen, and
+the function asserts that `out` is long enough, but that reasoning spans the whole loop and the
+Rust compiler does not make it. The check stays in every iteration, and so does its branch to the
+panic path. This is the one place in the kit where `unsafe` is the right tool, with the proof
+written next to it. For symmetry the C++ and Zig columns show the no-overlap variants I tried
+there:
+
+@@3 rust=t04/unchecked cpp=t04/restrict zig=t04/noalias
+
+Rust goes from 0.37 to 0.25, level with the others. The C++ and Zig variants changed nothing: their
+loops were already the same as Rust's unchecked one.
+
+### Vectorized is not the same as faster, and not vectorized is not the end
+
+On the array-of-structs loop, GCC is the slowest at 3.93 ns against 2.3 for everyone else, and it is
+the only one that vectorized. Clang's loop is seven instructions: load one particle's `x` and `y`,
+one multiply-add, store. GCC's loop is 55 instructions that collect fields from several 64-byte
+structs into vector registers with shuffles and extract them again afterwards. The gathering costs
+more than the arithmetic saves. No flag is needed to fix it: the struct-of-arrays layout gives
+every compiler a loop it vectorizes well, and all five converge on 0.55.
+
+GCC also trails on the plain sum (0.081 against 0.050). It vectorizes with one accumulator where
+LLVM interleaves four, the automatic form of topic 6.1. I found no source-level change that helps
+GCC without hurting the others; the portable answer is the explicit four-accumulator kernel, where
+GCC measures 0.042.
+
+Every 0.255 in the Zig 0.17 column is a scalar loop that the other compilers vectorized. Until the
+vectorizer returns in a release, write the vectors yourself; the code is the same on 0.18. Side by
+side, this is the form of the same sum that each toolchain needs: nothing special in Rust, a local
+in C++, explicit vectors in Zig 0.17.
+
+@@3 rust=t10/member cpp=t10/local_accumulator zig=t10/explicit_vectors
+
+With it, Zig 0.17 goes from 0.255 to 0.046, the fastest in its row.
+
+### The standard library: a small sort and a large string
+
+The arena example runs at 617 ns in Zig and 203 in Rust, and switching to a fixed buffer only
+brought Zig to 528. So the allocator was not the problem. A profile under `callgrind` counted about
+7,600 instructions per 13-word request, more than half of them in the sort: for short inputs Zig's
+standard library runs an insertion sort that swaps neighbouring elements, and each swap moves two
+16-byte slices through memory; the comparison is a byte-by-byte loop. Rust's small sort shifts
+elements past a hole instead and compares with `memcmp`. A shifting insertion sort is ten lines.
+
+The C++ arena version sorts `std::pmr::string` objects. Each is 32 bytes and has a move constructor
+that must handle the small-string case, so the sort moves twice the bytes of Rust's 16-byte `&str`
+and branches on every move. Storing the lower-cased bytes in the arena and sorting 16-byte
+`std::string_view`s keeps the allocation pattern and halves the element.
+
+@@3 rust="Unchanged from topic 8. Rust's standard small sort already shifts instead of swapping, and it compares with memcmp." cpp=t08/arena_views zig=t08/short_sort
+
+Zig goes from 528 to 168, ahead of Rust; C++ from 519 and 560 to 251 and 228. (The early return for
+lists shorter than two in the Zig sort is the empty-input bug from topic 13.) I first tried a
+cleverer fix for Zig, sorting on a precomputed 8-byte integer prefix; it made things worse, because
+the elements grew to 24 bytes and the swaps got more expensive. Profile before choosing the fix.
+
+Buffered output is the same pattern. With the system calls gone, C++ was the slowest at 22 to 25 ns
+per line, and the time is inside `operator<<`: a sentry object, a locale lookup and a virtual call
+for every number. `std::to_chars` does only the conversion.
+
+@@3 rust="Unchanged from topic 12 (13.9 ns per line). The C++ column now shows what Rust could gain by formatting integers into its own buffer." cpp=t12/to_chars zig="Unchanged from topic 12 (8.1 ns per line)."
+
+C++ goes from 22 ns to 3.5, the fastest in its row by a factor of two.
+
+### The scoreboard after leveling
+
+| Kernel | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang | Slowest / fastest (before) |
+|---|---|---|---|---|---|---|
+| 1. Table lookup | 0.55 | 0.61 | 0.57 | 0.54 | **0.48** | 1.3 (1.8) |
+| 3. Struct of arrays | **0.54** | 0.55 | 0.55 | 0.54 | 0.56 | 1.0 (1.5) |
+| 4. Branchless filter | 0.26 | 0.25 | **0.25** | 0.28 | 0.23 | 1.2 (1.5) |
+| 5. Scalar conditional sum | **0.55** | **0.55** | **0.58** | **0.55** | 0.48 | 1.2 (2.8) |
+| 8. Arena per request | **168** | **174** | 203 | **251** | **228** | 1.5 (3.0) |
+| 10. Sum into a local | **0.046** | 0.050 | 0.050 | 0.081 | 0.050 | 1.8 (5.1) |
+| 12. Buffered output | 8.1 | 9.8 | 13.9 | **3.5** | **3.6** | 4.0 (3.0) |
+
+Bold marks a cell that changed. Six of the seven gaps shrink, most of them to within noise. The
+seventh grows, because the C++ fix overshot: it is now Rust and Zig that could learn from it and
+format into their own buffer. That is the general lesson of this section. "Which language is
+fastest" was never the useful question. "What did this compiler do with this loop, and what is the
+smallest change that gets the best known loop out of it" is, and it has an answer every time.
+
+## Build-time enforcement: one rule set, three build systems
+
+**Each language gets three layers of checking, all three run inside the normal build, and a finding
+in any of them stops the build.** Knowing the thirteen topics does not keep them in a codebase; a
+check that fails the build does. This matters more when a model writes the code, because a model
+will happily produce the textbook version again tomorrow.
+
+| Layer | Rust | C++ | Zig |
+|---|---|---|---|
+| 1. The compiler, with warnings as errors | `[lints.rust]` table | 18 warning flags and `-Werror`, plus a few per compiler | The compiler is already strict: unused variables and ignored errors do not compile |
+| 2. The ecosystem linter, with a curated policy | clippy: 91 lints and 5 lint groups, mapped to the topics, thresholds in `clippy.toml` | clang-tidy: 39 checks and check groups with options, including the struct-padding analyzer | `zig fmt --check` |
+| 3. `perf_tidy.py`: the rules no existing tool has | 40 rules | 41 rules | 39 rules |
+| How it gates the build | `build.rs` prints `cargo::error` | `include(PerfLint.cmake)` and `perf_lint(target)` | `perf_lint.addTo(b, ...)` as a dependency of the install and test steps |
+
+### Why a third layer exists
+
+Clippy and clang-tidy are good at what can be decided from one expression: a needless clone, a
+`std::endl`, a missing `reserve`. They have no notion of "this function is a hot path", so they
+cannot say "no allocation here" or "no lock here". Zig has no lint tool at all. And none of them
+shares a vocabulary with the others, which matters when one team, or one model, writes all three
+languages.
+
+`perf_tidy.py` fills that gap. It is one Python file with no dependencies. It reads Rust, C++ and
+Zig, and reports the same rule names in all three. It works on the text: it blanks comments and
+strings, finds functions, loops and struct definitions by their brackets, computes struct layouts
+from field types, and matches patterns inside those regions.
+
+That design has an honest limit. A text-level tool has no type information, so it works by
+convention and can be wrong in both directions. Three mechanisms keep it useful anyway:
+
+- **Hot paths are declared, not guessed.** The strict rules only apply to code you mark.
+- **Every exception needs a reason.** An allow without one is itself a finding.
+- **Every rule is tested.** For each language there is a fixture that must trigger each rule on the
+  expected line and a clean fixture that must trigger nothing.
+
+The annotations are comments, and they are the same in all three languages:
+
+```text
+// tidy: hot-file                  every function in this file is a hot path
+// tidy: hot                       the next function is a hot path
+// tidy: allow(rule) reason        silence `rule` on this line or the next
+// tidy: allow-fn(rule) reason     silence `rule` in the next function or type
+// tidy: allow-file(rule) reason   silence `rule` in the whole file
+```
+
+### Wiring it into each build
+
+Rust runs the linter from `build.rs` and passes the findings to Cargo, which fails the build on any
+error. C++ needs one include, which turns on the warning set, clang-tidy on every translation unit,
+the linter before every build and link-time optimization. In Zig the lint is a build step that the
+install and test steps depend on.
+
+@@begin3
+@@rust
+// build.rs (copy lint/rust/build.rs)
+let output = Command::new("python3")
+    .arg(&script)
+    .args(["--format", "cargo"])
+    .arg(manifest_dir.join("src"))
+    .arg(manifest_dir.join("Cargo.toml"))
+    .output();
+match output {
+    // The script prints `cargo::error=...`
+    // lines; passing them through is what
+    // fails the build.
+    Ok(output) => {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    Err(error) => println!(
+        "cargo::warning=could not run perf_tidy: {error}"
+    ),
+}
+@@cpp cmake
+# CMakeLists.txt
+include(lint/cpp/PerfLint.cmake)
+
+add_library(fundamentals STATIC fundamentals.cpp)
+perf_lint(fundamentals)
+
+add_executable(tests tests.cpp)
+perf_lint(tests)
+
+# In a separate build directory:
+perf_sanitize(tests address)
+@@zig
+// build.zig (copy lint/zig/perf_lint.zig)
+const perf_lint = @import("perf_lint.zig");
+
+// No tests and no binaries without a clean lint.
+const lint = perf_lint.addTo(b, .{
+    .paths = &.{ "src", "build.zig" },
+});
+b.getInstallStep().dependOn(lint);
+test_step.dependOn(lint);
+@@end3
+
+### Layout checks at compile time
+
+The kit also has a small layout helper per language, so that a struct's size and padding are
+checked by the compiler itself:
+
+@@begin3
+@@rust
+assert_size!(Particle, 64);
+assert_no_padding!(Header {
+    id: u64,
+    length: u32,
+    kind: u16,
+    flags: u16,
+});
+assert_cache_aligned!(PaddedCounter);
+@@cpp
+PERF_ASSERT_SIZE(Particle, 64);
+PERF_ASSERT_NO_PADDING(Header, &Header::id,
+                       &Header::length,
+                       &Header::kind,
+                       &Header::flags);
+PERF_ASSERT_CACHE_ALIGNED(PaddedCounter);
+@@zig
+comptime {
+    layout.assertSize(Particle, 64);
+    layout.assertNoPadding(Header);
+    layout.assertCacheAligned(PaddedCounter);
+}
+@@end3
+
+### The rule catalog
+
+A tick means `perf_tidy.py` enforces the rule in that language and a fixture proves it. Where a cell
+names another tool, that tool covers the same ground. A dash means the construct does not exist in
+the language. `python3 lint/perf_tidy.py --list-rules` prints this list.
+
+| Topic | Rule | Rust | C++ | Zig |
+|---|---|---|---|---|
+| 1 | `function-too-long` (70 lines) | ✓ | ✓ | ✓ |
+| 1 | `line-too-long` (100 columns) | ✓ | ✓ | ✓ |
+| 1 | `recursion` | ✓ | ✓ | ✓ |
+| 1 | `dynamic-dispatch-in-hot-path` | ✓ | ✓ | ✓ |
+| 2 | `too-many-parameters` (more than 6) | ✓ | ✓ | ✓ |
+| 2 | `bool-parameters` | ✓ | ✓ | ✓ |
+| 2 | `small-type-by-reference` | clippy | ✓ | the compiler decides |
+| 2 | `global-allocator-in-library` | – | – | ✓ |
+| 3 | `linked-list` | ✓ | ✓ | ✓ |
+| 3 | `nested-growable` | ✓ | ✓ | ✓ |
+| 3 | `boxed-elements` | ✓ | ✓ | – |
+| 3 | `node-container-in-hot-path` | clippy `disallowed-types` | ✓ | – |
+| 3 | `siphash-in-hot-path` | ✓ | – | – |
+| 3 | `struct-padding` | ✓ | ✓ and clang-tidy | ✓ |
+| 3 | `bool-heavy-struct` | ✓ | ✓ | ✓ |
+| 3 | `missing-size-assert` | ✓ | ✓ | ✓ |
+| 3 | `arch-sized-field` | ✓ | ✓ | ✓ |
+| 4 | `branch-in-hot-loop` | ✓ | ✓ | ✓ |
+| 4 | `manual-bit-trick` | ✓ | ✓ | ✓ |
+| 4 | `division-in-hot-loop` | ✓ | ✓ | ✓ |
+| 5 | `simd-helper-not-inlined` (macerator) | ✓ | – | – |
+| 5 | `simd-tail-unhandled` (macerator) | ✓ | – | – |
+| 5 | `intrinsics-without-target` | – | ✓ | – |
+| 5 | `simd-without-dispatch` | macerator dispatches | ✓ | – |
+| 5 | `fixed-vector-width` | – | – | ✓ |
+| 5 | `default-prefetch-options` | – | – | ✓ |
+| 6 | `float-reduction-single-chain` | ✓ | ✓ | ✓ |
+| 6 | `atomic-array-unpadded` | ✓ | ✓ | ✓ |
+| 6 | `lock-in-hot-path` | ✓ | ✓ | ✓ |
+| 6 | `shared-ownership-in-hot-path` | ✓ | ✓ | – |
+| 6 | `unbounded-queue` | ✓ | – | – |
+| 6 | `seqcst-unjustified` | ✓ | ✓ | ✓ |
+| 7 | `benchmark-without-black-box` | ✓ | ✓ | ✓ |
+| 8 | `allocation-in-hot-path` | ✓ | ✓ | ✓ |
+| 8 | `allocation-in-loop` | ✓ | ✓ | ✓ |
+| 8 | `missing-reserve` | ✓ | clang-tidy | ✓ |
+| 10 | `member-accumulator` | the borrow checker | ✓ | ✓ |
+| 10 | `large-generic-function` | ✓ | ✓ | ✓ |
+| 10 | `inline-always-large` | ✓ | ✓ | ✓ |
+| 10 | `float-mode-unjustified` | – | – | ✓ |
+| 10 | `native-cpu-in-build`, `fast-math-global` | build files | build files | build files |
+| 11 | `release-build-not-tuned`, `warnings-not-strict` | `Cargo.toml` | `CMakeLists.txt` | – |
+| 12 | `endl` | – | ✓ and clang-tidy | – |
+| 12 | `unbuffered-file-write` | ✓ | – | – |
+| 12 | `unbuffered-writer` | – | – | ✓ |
+| 12 | `print-in-loop` | ✓ | ✓ | ✓ |
+| 12 | `flush-in-loop` | ✓ | ✓ | ✓ |
+| 12 | `io-call-in-loop` | ✓ | ✓ | ✓ |
+| 13 | `missing-assertion` | ✓ | ✓ | ✓ |
+| 13 | `compound-assertion` | ✓ | ✓ | ✓ |
+| 13 | `swallowed-error` | ✓ | ✓ | ✓ |
+| 13 | `unbounded-loop` | ✓ | ✓ | ✓ |
+| 13 | `exception-in-hot-path` | – | ✓ | – |
+| 13 | `allow-without-reason` | ✓ | ✓ | ✓ |
+
+That is 56 rules. Topic 9 has no row of its own on purpose: picking a cache-friendly algorithm is a
+design decision, and the rules that touch it (`linked-list`, `division-in-hot-loop`,
+`default-prefetch-options`) are listed under the topic that owns them.
+
+### Proof that it works
+
+The kit's `verify.sh` runs everything and takes about 80 seconds:
+
+- **The linter's self-test:** 16 fixtures, 124 rule-and-language pairs, every one firing on the
+  expected line and nowhere else.
+- **The three example projects under their full policy:** clippy with warnings denied, clang-tidy
+  and the warning set under both GCC and Clang, `zig fmt` and the linter in the Zig build. All
+  tests pass.
+- **The gates themselves:** the script copies each project, appends one function with a compound
+  assertion, and checks that the Rust, C++ and Zig builds all refuse to complete.
+
+Getting the examples themselves through the policy was instructive. The first run of the linter
+over my own example code produced 25 errors in Rust alone; clippy's policy added 68 warnings and
+clang-tidy 24 errors. Most were real: compound assertions, functions without a single assertion,
+unchecked return values, an uninitialized variable. The deliberate "before" examples are marked
+with allows that say so.
+
+### What cannot be enforced
+
+- **Whether you measured.** A linter can check that a benchmark hides its inputs, not that the
+  benchmark exists or that anyone ran it.
+- **Whether a branch is predictable.** That depends on the data. The rule asks for a comment and
+  trusts it.
+- **Whether the algorithm fits the hardware.** Topic 9 stays a matter of knowledge.
+- **Whether a lifetime grouping is right.** The linter sees an allocation on a hot path; it cannot
+  see that an arena would have been the answer.
+- **Semantics.** The C++ `member-accumulator` rule recognizes members by `this->`, a trailing
+  underscore or an `m_` prefix. Code that uses none of these conventions passes unnoticed.
+
+One clippy lint is switched off on purpose: `suboptimal_flops` recommends `mul_add` everywhere,
+which the assembly section shows is a library call on targets without FMA.
+
+## Skills: teaching the model the same rules
+
+**The linter catches a violation after the code is written. A skill prevents it from being
+written.** A skill is a short instruction file that the model loads when a task matches its
+description. The kit has one per language, and each encodes this article as a procedure rather
+than as reading material.
+
+| Skill | Loads when | Language-specific content |
+|---|---|---|
+| `rust-performance-fundamentals` | Rust work where performance matters, a new crate, or a review | macerator kernel template and its two traps, `bumpalo` arenas, the clippy policy, `build.rs` gate, when `unsafe` is justified |
+| `cpp-performance-fundamentals` | C++ work where performance matters, a new target, or a review | Intrinsics with `target` attributes and dispatch, `pmr` arenas, release-mode `CHECK`, sanitizers, the clang-tidy policy, `PerfLint.cmake` |
+| `zig-performance-fundamentals` | Zig work where performance matters, a new project, or a review | `@Vector` kernels, the missing vectorizer in 0.16 and 0.17, `MultiArrayList`, explicit allocators and writers, the build-step gate |
+
+All three share one structure, so a team that uses more than one language sees the same procedure
+three times.
+
+1. **A working order of eight steps.** Find the hot path and state a budget; design the data;
+   design the API layers and the memory plan; write the obvious loop and state the facts the
+   compiler lacks; remove branches, then vectorize, then parallelize; add assertions and a
+   differential test; measure; run the gates. The order matters, because each step assumes the
+   previous one. A model left to itself starts at step five.
+2. **The rules, numbered by topic** (A for API and clean code, D for data, B for branches, S for
+   SIMD, P for parallelism, M for memory and I/O, C for the compiler, K for correctness). Each rule
+   is one or two lines with the idiom spelled in that language, so the model has something to copy
+   rather than something to interpret.
+3. **A measurement protocol** with a benchmark harness that hides inputs and outputs, and the
+   instruction to read the assembly before explaining a surprising number.
+4. **Build-time enforcement**: how to wire the gates into a new project, with the policy inline for
+   the case where the kit is not in the repository.
+5. **A checklist to run before reporting done**, ending with: state what was measured, on what
+   data, and what could not be verified.
+
+### How the skill and the linter work together
+
+The two are deliberately written against each other. The skill tells the model to mark hot code
+with `// tidy: hot`, which is what switches the strict lint rules on. The linter's rule names
+appear in the skill, so when a build fails with `[allocation-in-hot-path]` the model is reading a
+term it has already been given a fix for. And both demand a written reason for every exception,
+which is the part a reviewer actually reads.
+
+A prompt that uses the pair can stay short:
+
+```text
+Use rust-performance-fundamentals. Add a function that counts the lines in a byte
+buffer. It runs on every request over buffers of 4 KiB to 4 MiB. Report ns per byte
+before and after against the obvious version.
+```
+
+The skill supplies the rest: the layered signature, the macerator kernel with its tail, the
+differential test over every length, the hidden-input benchmark and the gate run.
+
+### What a skill does not do
+
+A skill is guidance, and a model can drift from guidance in a long session. That is why the gates
+exist, and why they run in the build rather than in the prompt. Use the skill to get the code right
+the first time, and the build to prove that it stayed right.
+
+## The kit
+
+Everything measured or quoted above ships with the article as one archive.
+
+| Path | Contents |
+|---|---|
+| `examples/rust`, `examples/cpp`, `examples/zig` | One file per topic in each language, with tests. The same algorithms, data, seeds and sizes in all three. |
+| `examples/bench-all.sh`, `examples/summarize.py` | Builds every toolchain for the same target, runs the suite in interleaved rounds, and prints the table. |
+| `lint/perf_tidy.py`, `lint/test_perf_tidy.py`, `lint/fixtures/` | The cross-language linter, its self-test, and a triggering and a clean fixture per language. |
+| `lint/rust`, `lint/cpp`, `lint/zig` | Per-language policy and wiring: clippy tables and `build.rs`; `.clang-tidy` and `PerfLint.cmake`; `perf_lint.zig`. A layout helper for each. |
+| `skills/` | The three skills. |
+| `article/`, `tools/build_article.py` | The prose of this article and the script that inserts the code from the tested files. |
+| `tools/` | `looptext.py` and `asmstat.py`, for reading inner loops out of assembly files. |
+| `verify.sh` | Runs all of the above, including the proof that each build gate refuses a broken rule. |
+
+## Resources
+
+**1. Clean code**
+
+- *Clean Code* by Robert C. Martin (book, no free version)
+- Counterpoint: [Clean Code, Horrible Performance](https://www.computerenhance.com/p/clean-code-horrible-performance)
+
+**2. API design**
+
+- [Designing and Evaluating Reusable Components](https://caseymuratori.com/blog_0024): the write-up of Casey Muratori's 2004 lecture
+- [Semantic Compression](https://caseymuratori.com/blog_0015)
+
+**3. Data-oriented design**
+
+- [Data-Oriented Design](https://www.dataorienteddesign.com/dodbook/) by Richard Fabian: the web edition is free
+- [Mike Acton's CppCon 2014 talk](https://youtu.be/rX0ItVEVjHc)
+
+**4. Branchless**
+
+- [Algorithmica: Branchless Programming](https://en.algorithmica.org/hpc/pipelining/branchless/)
+- [Bit Twiddling Hacks](https://graphics.stanford.edu/~seander/bithacks.html)
+
+**5. SIMD**
+
+- [Algorithmica: SIMD](https://en.algorithmica.org/hpc/simd/)
+- [Designing a SIMD Algorithm from Scratch](https://mcyoung.xyz/2023/11/27/simd-base64/)
+- [Intel Intrinsics Guide](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html)
+- [macerator](https://crates.io/crates/macerator), the Rust SIMD crate used in the examples
+
+**6. Parallelism**
+
+- [Rust Atomics and Locks](https://marabos.nl/atomics/)
+- [Is Parallel Programming Hard, And, If So, What Can You Do About It?](https://www.kernel.org/pub/linux/kernel/people/paulmck/perfbook/perfbook.html)
+- [Preshing: An Introduction to Lock-Free Programming](https://preshing.com/20120612/an-introduction-to-lock-free-programming/)
+- [Parallelizing the Naughty Dog Engine Using Fibers](https://www.gdcvault.com/play/1022186/Parallelizing-the-Naughty-Dog-Engine) (GDC 2015, free to watch)
+
+**7. Measurement**
+
+- [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book): the PDF is free
+- [Performance-Aware Programming](https://www.computerenhance.com/) (paid course)
+
+**8. Allocation**
+
+- [Untangling Lifetimes: The Arena Allocator](https://www.rfleury.com/p/untangling-lifetimes-the-arena-allocator)
+- [Memory Allocation Strategies](https://www.gingerbill.org/series/memory-allocation-strategies/)
+- [Handles are the better pointers](https://floooh.github.io/2018/06/17/handles-vs-pointers.html)
+
+**9. Hardware-aware algorithms**
+
+- [Algorithms for Modern Hardware](https://en.algorithmica.org/hpc/)
+- [What Every Programmer Should Know About Memory](https://www.akkadia.org/drepper/cpumemory.pdf)
+
+**10. Working with the compiler**
+
+- [Advent of Compiler Optimisations 2025](https://xania.org/AoCO2025-archive): 25 daily posts by Matt Godbolt, one optimization each
+- [Agner Fog's optimization manuals](https://www.agner.org/optimize/)
+
+**11. Binary size**
+
+- [min-sized-rust](https://github.com/johnthagen/min-sized-rust)
+- [Bloaty](https://github.com/google/bloaty)
+- [A Whirlwind Tutorial on Creating Really Teensy ELF Executables](https://www.muppetlabs.com/~breadbox/software/tiny/teensy.html)
+
+**12. I/O and system calls**
+
+- [Lord of the io_uring](https://unixism.net/loti/)
+- [Systems Performance](https://www.brendangregg.com/systems-performance-2nd-edition-book.html) by Brendan Gregg (book)
+
+**13. Correctness tooling**
+
+- [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md): safety first, then performance, then developer experience
+- [Sanitizers wiki](https://github.com/google/sanitizers/wiki)
+- [libFuzzer](https://llvm.org/docs/LibFuzzer.html)

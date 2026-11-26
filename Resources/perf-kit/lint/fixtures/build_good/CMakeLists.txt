@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(fixture CXX)
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+include(PerfLint.cmake)
+add_executable(app main.cpp)
+target_compile_options(app PRIVATE -O2 -march=x86-64-v3)
+perf_lint(app)

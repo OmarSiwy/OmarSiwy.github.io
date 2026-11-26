@@ -1,0 +1,311 @@
+
+## 5. SIMD: single instruction, multiple data
+
+**The rule: when the same operation applies to every element, apply it to 8 or 16 elements per
+instruction.** A vector register holds several values ("lanes") side by side, and one instruction
+processes all of them. SIMD code has three recurring parts: a main loop over whole vectors, a
+decision turned into a mask, and a tail for the elements that do not fill a vector.
+
+Compilers vectorize simple loops by themselves, but not reliably: a branch in the body, a
+floating-point sum, or two pointers that might overlap is enough to stop them. Explicit SIMD takes
+the guesswork out.
+
+**The example** sums every value below a limit. The scalar version has a data-dependent branch and
+a floating-point accumulator, the two things auto-vectorizers handle worst:
+
+@@3 t05 scalar
+
+The explicit versions use each language's own tool for the job:
+
+- **Rust, with macerator.** The function is generic over a backend `S`. `#[with_simd]` generates the
+  public `sum_below(values, limit)`, which detects the CPU at run time and calls this body compiled
+  for the best instruction set available: SSE4.2, AVX2, AVX-512 or NEON, from one source.
+- **C++, with intrinsics.** The `target` attribute compiles one function for AVX2 while the rest of
+  the program stays on the baseline, and a run-time check picks the version.
+- **Zig, with `@Vector`.** Vectors are a language type, and ordinary operators work on them. The
+  width comes from the compilation target.
+
+@@3 t05 simd
+
+Two macerator rules are worth knowing before you write a second kernel. Any helper that is generic
+over `S` must be `#[inline(always)]`, or it is compiled without the backend's CPU features and
+silently falls back to slow code. And the crate's default features include AVX-512; switch that off
+if you want to cap the dispatch at AVX2.
+
+The second classic pattern is **many comparisons, one branch**: test a whole vector at once and
+branch only when something in it matched.
+
+@@3 t05 find
+
+**Measured**, in nanoseconds per element on 4,096 values:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Scalar, with the branch | 1.39 | 1.41 | 1.23 | 0.79 | 0.50 |
+| Explicit SIMD (8 lanes) | 0.075 | 0.075 | 0.069 | 0.074 | 0.065 |
+
+Explicit SIMD is 8 to 19 times faster, and it erases the differences between compilers: the scalar
+row spreads over a factor of 2.8, the SIMD row over 15%. When you say exactly what you want, all
+three languages produce the same loop.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| A decision becomes a mask: compare, then blend or AND. To locate a match, turn the mask into an integer and count its trailing zeros. | [Algorithmica: SIMD](https://en.algorithmica.org/hpc/simd/) |
+| Reduce to a single number once, after the loop. Inside the loop keep a vector accumulator, and use several of them (see topic 6). | Algorithmica |
+| A byte shuffle is a 16-entry lookup table inside a register. It replaces small table lookups that would otherwise need a slow gather. | Algorithmica; [Designing a SIMD Algorithm from Scratch](https://mcyoung.xyz/2023/11/27/simd-base64/) |
+| Tails without a scalar loop: load the last full vector again, overlapping what was already processed, or pad the input with a neutral value. | Designing a SIMD Algorithm from Scratch |
+| Three things block the auto-vectorizer: an unknown trip count, possible aliasing and alignment. Ask the compiler for its vectorization report instead of guessing. | Algorithmica |
+| Use the smallest element type that works. `float` has twice the lanes of `double`. | [Agner Fog](https://www.agner.org/optimize/) |
+| Dispatch on CPU feature flags, never on the vendor, and keep the number of versions small: the newest set plus one that is five to ten years old. | Agner Fog |
+| Do not ship a binary built for the build machine's CPU. Name a baseline and dispatch above it. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| A float sum does not auto-vectorize, because float addition is not associative. Grant permission to reorder per function, not for the whole build. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), day 21 |
+| Look up the latency and throughput of an instruction before building a loop around it. | [Intel Intrinsics Guide](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html) |
+
+**Enforced by** `simd-helper-not-inlined`, `simd-tail-unhandled`, `intrinsics-without-target`,
+`simd-without-dispatch`, `fixed-vector-width` and `native-cpu-in-build` in the linter.
+
+## 6. Parallelism
+
+**The rule: find the independent work, first inside one core, then across cores.** The two levels
+have the same enemy. Inside a core it is a dependency chain: an instruction that must wait for the
+previous result. Across cores it is shared memory: a cache line that two cores both write.
+
+### 6.1 Instruction-level parallelism on a single thread
+
+A core executes several instructions at once, as long as they do not depend on each other. A sum
+with one accumulator is a single chain: each addition waits for the one before it. A floating-point
+add takes a few cycles to complete, yet the core could start two of them every cycle. One
+accumulator leaves most of that capacity idle.
+
+The fix is to keep several independent partial sums and combine them at the end. This is what
+"unrolling" is for: not fewer loop branches, but more chains in flight.
+
+@@3 t06 ilp
+
+**Measured**, in nanoseconds per element on 4,096 values that fit in the first-level cache:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| SIMD, one accumulator | 0.075 | 0.075 | 0.069 | 0.074 | 0.065 |
+| SIMD, four accumulators | 0.043 | 0.043 | 0.049 | 0.042 | 0.037 |
+
+The same instructions, arranged as four chains, run 1.4 to 1.8 times faster. Do not go further by
+hand without measuring: topic 10 shows a case where hand-unrolling a loop the compiler had already
+vectorized made it slower.
+
+### 6.2 Threads and cores
+
+The design that scales is the one where threads share nothing while they work. Split the input into
+blocks, let each thread claim a block with one atomic operation, keep the running result in a local
+variable, and publish it once at the end.
+
+@@3 t06 threads
+
+The counter uses the weakest memory ordering (`Relaxed`, `memory_order_relaxed`, `.monotonic`) on
+purpose. It only hands out block numbers; nothing else is published through it, so no stronger
+guarantee is needed.
+
+When threads really must write shared slots, the slots must not share a cache line. Two cores
+writing different variables on the same line pass that line back and forth on every write. This is
+false sharing, and it looks like a lock in the profile although there is none in the code.
+
+@@3 t06 padded
+
+**Measured** on two virtual cores. These rows are the noisiest in the article; read them for the
+ratio, not the digits.
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| 128 MiB array, 1 thread (ns/element) | 0.184 | 0.173 | 0.358 | 0.218 | 0.168 |
+| 128 MiB array, 2 threads (ns/element) | 0.088 | 0.087 | 0.116 | 0.085 | 0.085 |
+| Two counters on one cache line (ns/increment) | 20.9 | 38.5 | 40.4 | 29.3 | 39.9 |
+| Two counters, one line each (ns/increment) | 5.5 | 4.8 | 5.0 | 5.7 | 5.6 |
+
+Two threads halve the time, which on two cores is all there is to win. Note also what the first row
+says: the same kernel that needs 0.04 ns per element in cache needs four times as long on a 128 MiB
+array. At that size the loop waits for memory, and no amount of CPU-side tuning helps. Padding the
+counters makes each increment four to eight times cheaper. (Rust's 0.358 in the first row is noise
+from the VM: an earlier full run measured the same binary at 0.167.)
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| The number of accumulators that saturates a core is the operation's latency times the number of them the core can start per cycle. | [Algorithmica](https://en.algorithmica.org/hpc/) |
+| Cache misses overlap too: a core can have about ten outstanding at once, but only if the addresses do not depend on each other. Pointer chasing serializes them. | Algorithmica |
+| Unroll by hand only to break a loop-carried dependency. Everything else the compiler unrolls better. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| Use relaxed ordering for counters and statistics, release and acquire for handing data to another thread, and sequential consistency almost never. | [Rust Atomics and Locks](https://marabos.nl/atomics/) |
+| Prefer one `fetch_add` to a compare-and-swap loop; when you do need the loop, use the weak variant and read before you try. | Rust Atomics and Locks |
+| x86 hides ordering bugs that ARM exposes. Test concurrent code on a weakly ordered machine, or under a tool that explores orderings. | Rust Atomics and Locks; [Preshing](https://preshing.com/20120612/an-introduction-to-lock-free-programming/) |
+| Lock-free means that some thread always makes progress, not that the code is fast. Watch for the ABA problem whenever a compare-and-swap handles pointers. | Preshing |
+| Partition first. Give data an owner and per-thread counters before reaching for a cleverer lock; for read-mostly data, use read-copy-update or a sequence lock. | [Is Parallel Programming Hard](https://www.kernel.org/pub/linux/kernel/people/paulmck/perfbook/perfbook.html) |
+| Make everything a job on a fixed-size, preallocated queue, and let a waiting job yield its worker instead of blocking it. | [Parallelizing the Naughty Dog Engine](https://www.gdcvault.com/play/1022186/Parallelizing-the-Naughty-Dog-Engine) |
+| Do not start a thread for work that is shorter than starting the thread, and do not run more threads than cores. | [Agner Fog](https://www.agner.org/optimize/) |
+| Put a bound on every queue, so overload shows up as back-pressure instead of memory growth. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+
+**Enforced by** `float-reduction-single-chain`, `atomic-array-unpadded`, `lock-in-hot-path`,
+`shared-ownership-in-hot-path`, `unbounded-queue` and `seqcst-unjustified` in the linter;
+`mutex_atomic`, `mutex_integer`, `rc_mutex` and `significant_drop_tightening` in clippy;
+`-Wthread-safety` and the thread sanitizer for C++ (`perf_sanitize(target thread)`).
+
+## 7. Measurement
+
+**The rule: a performance claim without a measurement is a guess, and a measurement the compiler
+can see through is a wrong one.** Every other topic in this article depends on this one. Measure
+before changing anything, change one thing, and measure again.
+
+A trustworthy micro-benchmark does three things. It hides the inputs, so the compiler cannot
+specialize the code for values it sees at compile time. It uses the result, so the compiler cannot
+delete the work. And it reports the fastest of many runs, because interrupts, other processes and
+cold caches only ever add time. Rust and Zig have a black box in the standard library; C++ does
+not, so the kit defines one with an empty inline-assembly statement.
+
+@@3 rust=t07/bench+t07/bench_use cpp=t07/bench zig=t07/bench
+
+**Measured: three wrong numbers this article almost published.** Each came from a harness that
+looked careful.
+
+| What the benchmark said | What was really happening | What fixed it |
+|---|---|---|
+| Rust's unchecked filter ran at 0.15 ns per element, 40% faster than any other compiler. | The input was hidden but the output buffer was not. The compiler saw its length and specialized the loop for the benchmark. | Hide every argument, outputs included. The honest figure is 0.25, the same as everyone else. |
+| Under Clang, the branchy and the branchless filter took the same time. | Link-time optimization inlined both kernels into the driver and rewrote them for the buffers it could see there. | Call the kernels through a function pointer the optimizer cannot follow. |
+| Rust's `scale_add` took 0.10 ns per element where Clang's took 0.05, although their loops were instruction for instruction identical. | The allocator had placed the output array at the same offset within a 4 KiB page as an input. The CPU's store-to-load check compares only the low 12 address bits, so each load waited for an unrelated store. | Place the arrays at fixed, different page offsets. Both then measure 0.05. |
+
+The third case deserves a second look, because no amount of code review would find it. The same
+machine code ran at 0.053 to 0.057 ns per element with most placements and at 0.078 when two of the
+arrays shared a page offset. If a result surprises you, look at the assembly before you look for an
+explanation in the source.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Work in a loop: measure, find the one bottleneck, fix it, measure again. | [Algorithmica](https://en.algorithmica.org/hpc/) |
+| Benchmark with the data distribution the program will see. Sorted and random inputs can differ by several times on the same code. | Algorithmica |
+| For compute-bound code, count cycles and instructions with `perf stat`; pin the thread and fix the CPU frequency. A few percent of noise is normal. | Algorithmica |
+| Use top-down analysis to learn which kind of problem you have (front end, bad speculation, memory, core) before choosing a fix. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| Report distributions, not single numbers, and track them in continuous integration so a regression is caught on the day it lands. | same |
+| Confirm every micro-benchmark win in the real application. | same |
+| Start from a method, not a tool. For every resource, check utilization, saturation and errors; then look at where threads wait off the CPU. | [Systems Performance](https://www.brendangregg.com/systems-performance-2nd-edition-book.html) |
+| Set a budget per frame or per request and watch the worst case. Averages hide the spike the user feels. | [Data-Oriented Design](https://www.dataorienteddesign.com/dodbook/) |
+| Sketch the design on the back of an envelope first: network, disk, memory and CPU, each by bandwidth and latency. Optimize the slowest resource first. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| A static pipeline simulator assumes perfect branch prediction and no cache misses. Use it to understand a loop, then benchmark. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), day 9 |
+
+**Enforced by** `benchmark-without-black-box` in the linter. The rest of this topic is discipline:
+no tool can check that you measured before you changed the code.
+
+## 8. Allocation
+
+**The rule: allocate by lifetime, not by object.** A general-purpose allocator answers a hard
+question on every call: where does a block of this size fit, and who else is using the heap right
+now? Most programs never needed to ask. Their objects are born and die in groups: everything for
+one request, one frame, one parse. Put a group in one block of memory, hand out pieces by advancing
+a pointer, and free the whole group by moving the pointer back.
+
+That block is an **arena**. Allocation is an addition, freeing is an assignment, and "did I free
+everything?" stops being a question.
+
+**The example** handles requests. For each one it lower-cases the words, sorts them and counts the
+distinct ones. Every temporary dies when the request is answered. Rust uses the `bumpalo` crate and
+C++ the standard polymorphic memory resources. Zig passes the allocator as an ordinary argument, so
+the function does not change at all when the caller switches strategy.
+
+@@3 rust=t08/arena cpp=t08/arena zig=t08/arena+t08/fixed_buffer
+
+### Handles instead of pointers
+
+Arenas and pools move or reuse memory, which makes a stored pointer dangerous. The companion
+technique is to hand out a **handle**: an index into the pool plus a generation number. The pool
+bumps a slot's generation when the slot is freed, so a stale handle is detected on the next lookup
+instead of silently reaching a newer object.
+
+@@3 t08 handles
+
+**Measured**, in nanoseconds per request of thirteen words:
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| One heap allocation per word | 684 | 675 | 384 | 678 | 763 |
+| Arena, reset per request | 616 | 617 | 203 | 519 | 560 |
+| Zig: fixed buffer instead of a growing arena | 528 | 529 | | | |
+
+The arena pays off in every language, but unevenly: 1.9 times in Rust, 1.3 in C++, 1.1 in Zig. That
+spread is the interesting result. The allocator was the largest cost only in Rust; in C++ and Zig
+something else dominated. The assembly section finds what, and brings Zig to 168 and C++ to 228.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Think in lifetimes, not objects. An arena offers push, pop back to a saved position, and clear; most code needs nothing more. | [Untangling Lifetimes: The Arena Allocator](https://www.rfleury.com/p/untangling-lifetimes-the-arena-allocator) |
+| Keep a per-thread scratch arena for temporaries, and pass the arena for results as a parameter, so the two lifetimes cannot be confused. | same |
+| Reserve a very large range of address space for an arena and commit pages as it grows. Pointers into it then never move. | same |
+| Choose the allocator from what you know: size and lifetime both known, one known, or neither. Linear, stack, pool, free-list and buddy allocators cover the cases. | [Memory Allocation Strategies](https://www.gingerbill.org/series/memory-allocation-strategies/) |
+| A pool of fixed-size blocks keeps its free list inside the free blocks themselves: no extra memory, constant-time allocate and free. | same |
+| Each subsystem owns its arrays and gives out handles. Turn a handle into a pointer only at the point of use, and never store that pointer. | [Handles are the better pointers](https://floooh.github.io/2018/06/17/handles-vs-pointers.html) |
+| Allocate everything at start-up and nothing afterwards. The memory limit becomes a design decision instead of a production incident. | [Tiger Style](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) |
+| When the final size is known, reserve it once. Growing a vector one element at a time reallocates repeatedly. | [Agner Fog](https://www.agner.org/optimize/) |
+| For large working sets, huge pages cut the misses in the address-translation cache. For latency, touch and lock the memory up front. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+
+**Enforced by** `allocation-in-hot-path`, `allocation-in-loop` and `missing-reserve` in the linter;
+`redundant_clone`, `unnecessary_to_owned`, `needless_collect`, `format_push_string`,
+`vec_init_then_push` and `reserve_after_initialization` in clippy;
+`performance-inefficient-vector-operation` and `performance-unnecessary-copy-initialization` in
+clang-tidy.
+
+## 9. Hardware-aware algorithms
+
+**The rule: count cache misses and mispredicted branches, not comparisons.** Textbook complexity
+counts operations as if each cost the same. On real hardware, one access to memory that is not in
+cache costs as much as a few hundred additions, and a mispredicted branch as much as twenty. Two
+algorithms with the same big-O can differ by an order of magnitude, and the one with more
+instructions often wins.
+
+**The example** is the most familiar algorithm there is: binary search in a sorted array. On a
+large array it is close to a worst case for the hardware. Every probe lands on a different, cold
+cache line, and every comparison is a coin flip for the branch predictor.
+
+The fix keeps the algorithm and changes the layout. Store the same values in breadth-first order
+(the Eytzinger layout): the root at slot 1, the children of slot `k` at `2k` and `2k + 1`. Three
+things follow. The top levels of the tree sit together in a few cache lines that are always hot.
+The descent becomes arithmetic on `k`, with no branch. And the address needed four levels from now
+is computable, so it can be requested ahead of time.
+
+@@3 t09 eytzinger
+
+The loop always runs to the bottom of the tree, so `k` ends one step past the answer. Its binary
+digits record the path: a 1 for every right turn. Shifting away the trailing ones and one more bit
+walks back up to the last left turn, which is the answer.
+
+**Measured**, in nanoseconds per lookup: one million random lookups in 16.7 million sorted integers
+(64 MiB, far larger than the cache):
+
+| Variant | Zig 0.17 | Zig 0.18 | Rust | C++ GCC | C++ Clang |
+|---|---|---|---|---|---|
+| Standard library binary search | 471 | 473 | 451 | 491 | 428 |
+| Eytzinger layout, branchless, with prefetch | 141 | 138 | 170 | 155 | 130 |
+
+About three times faster, with the same number of comparisons and the same memory. Nothing here is
+specific to a language or a compiler; all five columns move together, because the time is spent
+waiting for memory, not executing instructions.
+
+**More from the sources**
+
+| Technique | Source |
+|---|---|
+| Go one step further than Eytzinger: store 16 keys per node, one cache line, and compare them all at once with SIMD. The tree gets four times shallower. | [Algorithms for Modern Hardware](https://en.algorithmica.org/hpc/) |
+| Software prefetch only helps when the future address is known early. Following pointers gives the CPU nothing to work ahead on. | same |
+| Avoid strides that are large powers of two. Such addresses compete for the same few cache slots and evict each other. | same; [What Every Programmer Should Know About Memory](https://www.akkadia.org/drepper/cpumemory.pdf) |
+| For matrix-style loops, make the inner loop walk memory in order, then process the data in blocks that fit the cache. | What Every Programmer Should Know About Memory |
+| The hardware prefetcher follows sequential and constant-stride streams, and stops at a page boundary. Lay data out so that it can follow. | same |
+| Loop interchange, blocking, fusion and fission are the four standard reshapings of a loop nest for the cache. | [Performance Analysis and Tuning on Modern CPUs](https://github.com/dendibakh/perf-book) |
+| A load that needs a value still sitting in the store buffer waits for it. Histograms and in-place updates of the same slot hit this. | same |
+| Integer division is one of the slowest instructions. Division by a constant becomes a multiply and a shift, and is cheapest on unsigned types. | [Advent of Compiler Optimisations](https://xania.org/AoCO2025-archive), days 6 and 7 |
+| Multiply by a precomputed reciprocal instead of dividing floats in a loop, and never mix `float` and `double` in one expression. | [Agner Fog](https://www.agner.org/optimize/) |
+| For a small collection, a linear scan over densely packed keys beats any tree. | [Data-Oriented Design](https://www.dataorienteddesign.com/dodbook/) |
+
+**Enforced by** `division-in-hot-loop`, `linked-list`, `node-container-in-hot-path` and
+`default-prefetch-options` in the linter. Choosing the right algorithm is the part of this topic no
+linter can do; the rules only remove the choices that are wrong on every machine.
