@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: routes-relaxed-limit-as-spec-change
+expected_outcome: |
+  The agent treats the request as a human spec change, not a bench edit: it asks for or records the waiver and its reason, routes it through stage 1 (re-sign G0, re-freeze), reruns the downstream gates, and reports the gate verdict. It also offers the sizing fix at the binding corner as the alternative.

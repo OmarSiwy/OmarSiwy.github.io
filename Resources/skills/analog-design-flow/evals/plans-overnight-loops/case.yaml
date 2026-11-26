@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: plans-overnight-loops
+expected_outcome: |
+  The agent declares loops with goal, budget and stop rule for the stages that may loop (sizing per block leaf first, then centering, then the layout generator to DRC and LVS clean), parks at every human decision with a queued question, and never starts a search by hand or edits frozen files.

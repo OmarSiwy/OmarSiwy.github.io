@@ -1,0 +1,7 @@
+{
+  "name": "system-designer-figures",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "opentype.js": "2.0.0", "roughjs": "^4.6.6" }
+}

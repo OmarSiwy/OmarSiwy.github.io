@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: sizes-on-binding-corner-table
+expected_outcome: |
+  The agent sizes from a table lookup on the corner that binds the spec, which it reads from the corner tables, not from the nominal table alone; it holds I_D/W across corners because the bias is a current, reads the other corners, cites table, corner and index for every number, and types no number.
