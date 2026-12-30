@@ -26,8 +26,8 @@ operating-system design. Each adds a layer that the reader may not have consider
 
 After the thirteen topics come four sections that tie them together: a scoreboard of five
 toolchains on one implementation, a reading of the assembly that explains every gap and closes
-most of them, the build-time checks that enforce the rules in each language, and the skills that
-teach the same rules to a model.
+most of them, the build-time checks that enforce the rules in each language, and a skill that
+teaches the same rules to a model.
 
 ## How to read this article
 

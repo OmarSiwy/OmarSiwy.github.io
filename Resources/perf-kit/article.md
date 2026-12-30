@@ -26,8 +26,8 @@ operating-system design. Each adds a layer that the reader may not have consider
 
 After the thirteen topics come four sections that tie them together: a scoreboard of five
 toolchains on one implementation, a reading of the assembly that explains every gap and closes
-most of them, the build-time checks that enforce the rules in each language, and the skills that
-teach the same rules to a model.
+most of them, the build-time checks that enforce the rules in each language, and a skill that
+teaches the same rules to a model.
 
 ## How to read this article
 
@@ -4093,56 +4093,57 @@ with allows that say so.
 One clippy lint is switched off on purpose: `suboptimal_flops` recommends `mul_add` everywhere,
 which the assembly section shows is a library call on targets without FMA.
 
-## Skills: teaching the model the same rules
+## A skill: teaching the model the same rules
 
 **The linter catches a violation after the code is written. A skill prevents it from being
 written.** A skill is a short instruction file that the model loads when a task matches its
-description. The kit has one per language, and each encodes this article as a procedure rather
-than as reading material.
+description. The kit has one, `ideal-code`, for C, C++, Zig and Rust. It encodes this article as a
+procedure rather than as reading material.
 
-| Skill | Loads when | Language-specific content |
+Its rules are triggers: something the model can see in the source, and the form to write for it. A
+trigger needs no profiler, so the rules apply to all code, not only to the code somebody marked as
+hot. The model makes five passes, in an order where each one removes work from the next.
+
+| Pass | Looks at | One of its triggers |
 |---|---|---|
-| `rust-performance-fundamentals` | Rust work where performance matters, a new crate, or a review | macerator kernel template and its two traps, `bumpalo` arenas, the clippy policy, `build.rs` gate, when `unsafe` is justified |
-| `cpp-performance-fundamentals` | C++ work where performance matters, a new target, or a review | Intrinsics with `target` attributes and dispatch, `pmr` arenas, release-mode `CHECK`, sanitizers, the clang-tidy policy, `PerfLint.cmake` |
-| `zig-performance-fundamentals` | Zig work where performance matters, a new project, or a review | `@Vector` kernels, the missing vectorizer in 0.16 and 0.17, `MultiArrayList`, explicit allocators and writers, the build-step gate |
+| 1. Data | Every struct, field, array and constant | A loop that skips elements on a flag: use one array per state, and no flag |
+| 2. Variables and memory | Every variable and every allocation | A field updated inside a loop: update a local copy, and store it back once |
+| 3. Branches | Every branch that can run repeatedly | Both sides are cheap and neither is rare: compute both and select one |
+| 4. Loops | What each iteration hands to the next, and how the loop reaches memory | Reading `table[index[i]]` from a large table with real work per step: prefetch 16 steps ahead |
+| 5. Functions, files and docs | Every function, public declaration and file | A second case exists today: use the cheapest mechanism that covers both |
 
-All three share one structure, so a team that uses more than one language sees the same procedure
-three times.
+The details sit in files the model opens when it needs them: one per language with the forms as
+tested code, `measure.md` with the measurement protocol, and `RESEARCH.md` with the evidence behind
+each rule.
 
-1. **A working order of eight steps.** Find the hot path and state a budget; design the data;
-   design the API layers and the memory plan; write the obvious loop and state the facts the
-   compiler lacks; remove branches, then vectorize, then parallelize; add assertions and a
-   differential test; measure; run the gates. The order matters, because each step assumes the
-   previous one. A model left to itself starts at step five.
-2. **The rules, numbered by topic** (A for API and clean code, D for data, B for branches, S for
-   SIMD, P for parallelism, M for memory and I/O, C for the compiler, K for correctness). Each rule
-   is one or two lines with the idiom spelled in that language, so the model has something to copy
-   rather than something to interpret.
-3. **A measurement protocol** with a benchmark harness that hides inputs and outputs, and the
-   instruction to read the assembly before explaining a surprising number.
-4. **Build-time enforcement**: how to wire the gates into a new project, with the policy inline for
-   the case where the kit is not in the repository.
-5. **A checklist to run before reporting done**, ending with: state what was measured, on what
-   data, and what could not be verified.
+The skill is newer than the rest of this article and departs from it in three places:
+
+- **Vector width.** The examples here take the width from the target or from a SIMD library. The
+  skill works in fixed blocks of 128 bytes and lets the compiler split each block across the
+  registers it has. The source is the same for every CPU, and so are float totals, down to the last
+  bit.
+- **When to go branchless.** Topic 4 asks whether the data is predictable. The skill asks what the
+  skipped work costs, because that is visible in the source.
+- **Totals.** The sums here stay in `f32`. The skill totals `f32` values in `f64`, because a long
+  `f32` total drifts: a plain `f32` loop puts the mean of five million copies of 88.5 at 93.57.
 
 ### How the skill and the linter work together
 
-The two are deliberately written against each other. The skill tells the model to mark hot code
-with `// tidy: hot`, which is what switches the strict lint rules on. The linter's rule names
-appear in the skill, so when a build fails with `[allocation-in-hot-path]` the model is reading a
-term it has already been given a fix for. And both demand a written reason for every exception,
-which is the part a reviewer actually reads.
+They are independent, and each covers what the other cannot. The skill shapes all the code as it is
+written and needs no marks. The linter's strict rules switch on only for code marked `// tidy: hot`,
+so ask for the mark in the prompt. One rule disagrees with the skill: `fixed-vector-width` wants the
+width to come from the target, so a literal block size needs an allow with a written reason.
 
-A prompt that uses the pair can stay short:
+A prompt that uses both can stay short:
 
 ```text
-Use rust-performance-fundamentals. Add a function that counts the lines in a byte
-buffer. It runs on every request over buffers of 4 KiB to 4 MiB. Report ns per byte
-before and after against the obvious version.
+Use ideal-code. Add a function that counts the lines in a byte buffer. It runs on
+every request over buffers of 4 KiB to 4 MiB. Mark it `// tidy: hot` and make the
+linter pass. Report ns per byte before and after against the obvious version.
 ```
 
-The skill supplies the rest: the layered signature, the macerator kernel with its tail, the
-differential test over every length, the hidden-input benchmark and the gate run.
+The skill supplies the rest: the form of the loop, the test against the plain loop at every length,
+and the measurement protocol.
 
 ### What a skill does not do
 
@@ -4160,7 +4161,7 @@ Everything measured or quoted above ships with the article as one archive.
 | `examples/bench-all.sh`, `examples/summarize.py` | Builds every toolchain for the same target, runs the suite in interleaved rounds, and prints the table. |
 | `lint/perf_tidy.py`, `lint/test_perf_tidy.py`, `lint/fixtures/` | The cross-language linter, its self-test, and a triggering and a clean fixture per language. |
 | `lint/rust`, `lint/cpp`, `lint/zig` | Per-language policy and wiring: clippy tables and `build.rs`; `.clang-tidy` and `PerfLint.cmake`; `perf_lint.zig`. A layout helper for each. |
-| `skills/` | The three skills. |
+| `../skills/ideal-code/` | The skill: its instructions, one file per language, and the evidence. |
 | `article/`, `tools/build_article.py` | The prose of this article and the script that inserts the code from the tested files. |
 | `tools/` | `looptext.py` and `asmstat.py`, for reading inner loops out of assembly files. |
 | `verify.sh` | Runs all of the above, including the proof that each build gate refuses a broken rule. |

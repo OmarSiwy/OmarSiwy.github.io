@@ -15,7 +15,7 @@ lint/test_perf_tidy.py, lint/fixtures/   its self-test
 lint/rust             lints.toml, clippy.toml, rustfmt.toml, build.rs, layout.rs
 lint/cpp              .clang-tidy, PerfLint.cmake, layout.hpp
 lint/zig              perf_lint.zig, layout.zig
-../skills/            one skill per language (rust/cpp/zig-performance-fundamentals)
+../skills/ideal-code/ the coding skill for C, C++, Zig and Rust
 tools/                looptext.py, asmstat.py (assembly), build_article.py
 results/              raw.csv and best.csv from the run quoted in the article
 verify.sh             runs every check, including "a broken rule must fail the build"
